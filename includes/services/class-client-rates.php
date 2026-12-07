@@ -15,6 +15,11 @@
  * basic_cost". The migration rate phase and the nightly sync both call
  * ensure_default_for_client(); neither carries its own copy.
  *
+ * K24 ITEM 2 adds the second, and only other, write path: set_default_rate(),
+ * the operator's "Default rate ($/meal)" in the client editor. It updates the
+ * default row in place (stable rate_id) or creates one. Nothing else inserts
+ * or edits a default rate row.
+ *
  * TWO RULES IT ENFORCES (K22 ITEM 3):
  *   1. It never writes a $0.00 rate. The migration used to write a $0.00
  *      'Standard' row when basic_cost was missing, purely so the client left
@@ -30,10 +35,11 @@
  * is_default = 1 row is never touched — including the pre-K22 $0.00 rows,
  * whose removal is an operator data decision, not this code's.
  *
- * AUTHORISATION: this class has no capability check of its own because its
- * main caller is cron (no user). Interactive callers gate before reaching it
- * (the migration phase via guard_phase(); the dashboard via
- * MealsDB_Permissions::enforce()).
+ * AUTHORISATION: the basic_cost path has no capability check of its own
+ * because its main caller is cron (no user). Interactive callers gate before
+ * reaching it (the migration phase via guard_phase(); the dashboard via
+ * MealsDB_Permissions::enforce()). set_default_rate() is interactive-only and
+ * re-checks the plugin capability itself (Pattern 1, service layer).
  *
  * @package MealsDB
  */
@@ -64,13 +70,36 @@ class MealsDB_Client_Rates {
     /** A DB read/write failed. Not a business outcome — the client is still unrated. */
     public const STATUS_ERROR              = 'error';
 
+    /** set_default_rate() outcomes (K24 ITEM 2). */
+    public const STATUS_UPDATED         = 'updated';
+    public const STATUS_UNCHANGED       = 'unchanged';
+    public const STATUS_NOT_BILLED_TYPE = 'not_billed_type';
+    public const STATUS_INVALID_RATE    = 'invalid_rate';
+    public const STATUS_FORBIDDEN       = 'forbidden';
+
+    /**
+     * The client types whose rate reaches an invoice — BILLED_TYPES_SQL as a
+     * list, for PHP-side checks (the client editor, set_default_rate()).
+     */
+    public const BILLED_TYPES = ['SDNB', 'Veteran'];
+
+    /**
+     * Invoice-draft pipelines that bill each client type at its resolved
+     * rate. A rate change makes an unfinalized draft in one of these stale
+     * until it is regenerated (K24 ITEM 2 notice).
+     */
+    private const DRAFT_PIPELINES_BY_TYPE = [
+        'SDNB'    => ['sdnb_legacy', 'sdnb_new_portal'],
+        'Veteran' => ['vac'],
+    ];
+
     /**
      * Client types whose rate reaches an invoice. Private clients are
      * excluded from the nightly pass and the dashboard panel: their orders
      * are priced from WooCommerce products and their rate never reaches a
      * price or an invoice.
      */
-    private const BILLED_TYPES_SQL = "c.client_type IN ('SDNB', 'Veteran')";
+    private const BILLED_TYPES_SQL = "c.client_type IN ('SDNB', 'Veteran')"; // keep in step with BILLED_TYPES
 
     private const NIGHTLY_BATCH = 200;
 
@@ -245,6 +274,267 @@ class MealsDB_Client_Rates {
         // A committed change to a data record -> the audit log (Pattern 6).
         MealsDB_Logger::log('rate_default_created', $client_id, 'default_rate', null, $rate, 'basic_cost');
 
+        return $result;
+    }
+
+    // ---------------------------------------------------------------------
+    // Operator-set default rate (K24 ITEM 2)
+    // ---------------------------------------------------------------------
+
+    /** Is $client_type one whose rate reaches an invoice (SDNB / Veteran)? */
+    public static function is_billed_type(string $client_type): bool {
+        $type = strtoupper(trim($client_type));
+        foreach (self::BILLED_TYPES as $billed) {
+            if ($type === strtoupper($billed)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * The client's default rate row — the is_default = 1 row that billing
+     * (resolve_rate_for_order) reads.
+     *
+     * @return array{rate_id: int, rate: string, cents: int}|null|false
+     *         null when the client has no default row; false when the read
+     *         failed (never mistake a failed read for "unrated": the caller
+     *         would then offer to create a second default row).
+     */
+    public static function get_default_rate(int $client_id) {
+        global $wpdb;
+        if ($client_id <= 0) {
+            return null;
+        }
+        $rates_table = self::table(MealsDB_Tables::CLIENT_RATES);
+        $wpdb->last_error = '';
+        $row = $wpdb->get_row($wpdb->prepare(
+            "SELECT rate_id, rate FROM `{$rates_table}` WHERE client_id = %d AND is_default = 1 ORDER BY rate_id ASC LIMIT 1",
+            $client_id
+        ), ARRAY_A);
+        if (!is_array($row)) {
+            return (string) $wpdb->last_error !== '' ? false : null;
+        }
+        $cents = MealsDB_Money::to_cents((string) $row['rate']);
+        return [
+            'rate_id' => (int) $row['rate_id'],
+            'rate'    => MealsDB_Money::format($cents),
+            'cents'   => $cents,
+        ];
+    }
+
+    /**
+     * Set a client's default rate from the client editor. The ONLY write
+     * path for an operator-entered default rate (K24 ITEM 2); K22's
+     * ensure_default_for_client() remains the only basic_cost-derived one.
+     *
+     *   - Client has a default row: UPDATE its `rate` IN PLACE. Never a new
+     *     row: rate_id must stay stable, because orders carry it as
+     *     mealsdb_rate_id (client routing) and Quick Order's selector lists
+     *     every row for the client. A stale default_rate_id pointer is
+     *     re-pointed at the default row.
+     *   - No default row: INSERT one (DEFAULT_LABEL, is_default = 1,
+     *     effective_date today in site time) and link default_rate_id.
+     *
+     * Never alters an order or a finalized invoice: orders keep their own WC
+     * line prices, and an invoice draft's resolved_rate is a frozen cell.
+     * Never writes basic_cost — K22's nightly is fill-blank, so once a
+     * default row exists it never touches this client again.
+     *
+     * Statuses: created | updated | unchanged | not_billed_type |
+     * invalid_rate | forbidden | skipped (no such client) | error.
+     *
+     * @param int $cents New rate in integer cents.
+     * @return array{status: string, client_id: int, rate?: string, old_rate?: ?string, rate_id?: int, reason?: string}
+     */
+    public static function set_default_rate(int $client_id, int $cents): array {
+        global $wpdb;
+
+        $result = ['status' => self::STATUS_SKIPPED, 'client_id' => $client_id];
+
+        // Pattern 1, service layer: the client form already checked, but a
+        // future caller (CLI, REST, import) must not change a billing rate
+        // without the plugin capability. Same guard shape as
+        // MealsDB_Client_Form::is_authorized_to_modify_clients().
+        if (class_exists('MealsDB_Permissions') && function_exists('is_user_logged_in') && function_exists('current_user_can')
+            && !MealsDB_Permissions::can_access_plugin()) {
+            $result['status'] = self::STATUS_FORBIDDEN;
+            return $result;
+        }
+
+        if ($cents < self::MIN_RATE_CENTS || $cents > self::MAX_RATE_CENTS) {
+            $result['status'] = self::STATUS_INVALID_RATE;
+            $result['reason'] = sprintf('Rate must be between %s and %s.', MealsDB_Money::format(self::MIN_RATE_CENTS), MealsDB_Money::format(self::MAX_RATE_CENTS));
+            return $result;
+        }
+        if ($client_id <= 0) {
+            $result['reason'] = 'invalid_client_id';
+            return $result;
+        }
+
+        $clients_table = self::table(MealsDB_Tables::CLIENTS);
+        $rates_table   = self::table(MealsDB_Tables::CLIENT_RATES);
+        $rate          = MealsDB_Money::format($cents);
+        $result['rate'] = $rate;
+
+        $wpdb->last_error = '';
+        $client = $wpdb->get_row($wpdb->prepare(
+            "SELECT client_id, client_type, default_rate_id FROM `{$clients_table}` WHERE client_id = %d LIMIT 1",
+            $client_id
+        ), ARRAY_A);
+        if (!is_array($client)) {
+            if ((string) $wpdb->last_error !== '') {
+                return self::set_rate_failed($result, 'client lookup');
+            }
+            $result['reason'] = 'client_not_found';
+            return $result;
+        }
+        if (!self::is_billed_type((string) ($client['client_type'] ?? ''))) {
+            // Private clients are priced from WooCommerce products; their
+            // rate never reaches an invoice, so it is not editable here.
+            $result['status'] = self::STATUS_NOT_BILLED_TYPE;
+            return $result;
+        }
+
+        $current = self::get_default_rate($client_id);
+        if ($current === false) {
+            return self::set_rate_failed($result, 'default-rate lookup');
+        }
+
+        if ($current !== null) {
+            $result['rate_id']  = $current['rate_id'];
+            $result['old_rate'] = $current['rate'];
+            if ($current['cents'] === $cents) {
+                $result['status'] = self::STATUS_UNCHANGED;
+                return $result;
+            }
+            $updated = $wpdb->update(
+                $rates_table,
+                // Decimal STRING, not %f (no float round trip into DECIMAL).
+                ['rate' => $rate],
+                ['rate_id' => $current['rate_id'], 'client_id' => $client_id],
+                ['%s'],
+                ['%d', '%d']
+            );
+            if ($updated === false) {
+                return self::set_rate_failed($result, 'rate UPDATE');
+            }
+            $result['status'] = self::STATUS_UPDATED;
+            self::link_default_rate($client_id, $current['rate_id'], (int) ($client['default_rate_id'] ?? 0));
+            // A committed change to a billing record -> the audit log (Pattern 6).
+            MealsDB_Logger::log('rate_default_updated', $client_id, 'default_rate', $current['rate'], $rate, 'client_form');
+            return $result;
+        }
+
+        $inserted = $wpdb->insert(
+            $rates_table,
+            [
+                'client_id'      => $client_id,
+                'label'          => self::DEFAULT_LABEL,
+                'rate'           => $rate,
+                'is_default'     => 1,
+                // Site-local business day, as ensure_default_for_client().
+                'effective_date' => current_time('Y-m-d'),
+            ],
+            ['%d', '%s', '%s', '%d', '%s']
+        );
+        if ($inserted === false) {
+            return self::set_rate_failed($result, 'rate INSERT');
+        }
+        $rate_id            = (int) $wpdb->insert_id;
+        $result['status']   = self::STATUS_CREATED;
+        $result['rate_id']  = $rate_id;
+        $result['old_rate'] = null;
+        self::link_default_rate($client_id, $rate_id, (int) ($client['default_rate_id'] ?? 0));
+        MealsDB_Logger::log('rate_default_created', $client_id, 'default_rate', null, $rate, 'client_form');
+        return $result;
+    }
+
+    /**
+     * Distinct billing months ('Y-m', ascending) with an UNFINALIZED invoice
+     * draft (status 'draft') in a pipeline that bills $client_type. Reads
+     * only pipeline / billing_month / status — never the encrypted payload,
+     * so it cannot say whether the client is IN the draft, only that a
+     * regenerate would pick up the new rate. Null when the read failed;
+     * [] for a non-billed type.
+     *
+     * @return string[]|null
+     */
+    public static function unfinalized_draft_months(string $client_type): ?array {
+        global $wpdb;
+        $pipelines = null;
+        foreach (self::DRAFT_PIPELINES_BY_TYPE as $type => $list) {
+            if (strtoupper(trim($client_type)) === strtoupper($type)) {
+                $pipelines = $list;
+            }
+        }
+        if ($pipelines === null) {
+            return [];
+        }
+        $table = self::table(MealsDB_Tables::INVOICE_DRAFTS);
+        $in    = implode(', ', array_fill(0, count($pipelines), '%s'));
+        $rows  = $wpdb->get_col($wpdb->prepare(
+            "SELECT DISTINCT billing_month FROM `{$table}`
+              WHERE status = 'draft' AND pipeline IN ({$in})
+              ORDER BY billing_month ASC",
+            ...$pipelines
+        ));
+        if (!is_array($rows)) {
+            return null;
+        }
+        $months = array_values(array_unique(array_map('strval', $rows)));
+        sort($months, SORT_STRING);
+        return $months;
+    }
+
+    /**
+     * Point meals_clients.default_rate_id at the default row when it does not
+     * already. A failed link is degraded, not failed: billing reads the
+     * is_default = 1 row, so the rate itself is in force — only Quick Order's
+     * preselect pointer is stale (same reasoning as ensure_default_for_client).
+     */
+    private static function link_default_rate(int $client_id, int $rate_id, int $current_pointer): void {
+        global $wpdb;
+        if ($current_pointer === $rate_id) {
+            return;
+        }
+        $linked = $wpdb->update(
+            self::table(MealsDB_Tables::CLIENTS),
+            ['default_rate_id' => $rate_id],
+            ['client_id' => $client_id],
+            ['%d'],
+            ['%d']
+        );
+        if ($linked === false) {
+            MealsDB_Logger::error(sprintf('[MealsDB Rates] default_rate_id link failed for client_id=%d rate_id=%d: %s', $client_id, $rate_id, (string) $wpdb->last_error));
+            MealsDB_Event_Log::record([
+                'severity' => 'error', 'category' => 'billing', 'subsystem' => 'client_rates',
+                'event' => 'rate.default_link_failed', 'outcome' => MealsDB_Event_Log::OUTCOME_DEGRADED,
+                'message' => sprintf('Default rate row %d is set for client %d but default_rate_id was not updated.', $rate_id, $client_id),
+                'context' => ['client_id' => $client_id, 'rate_id' => $rate_id],
+            ]);
+        }
+    }
+
+    /**
+     * A failed DB step in set_default_rate(): the operator's rate was NOT
+     * saved. Recorded as `failed` on the event log (K24 ITEM 2).
+     *
+     * @param array<string, mixed> $result
+     * @return array<string, mixed>
+     */
+    private static function set_rate_failed(array $result, string $what): array {
+        global $wpdb;
+        $error = (string) $wpdb->last_error;
+        $result['status'] = self::STATUS_ERROR;
+        $result['reason'] = $what . ' failed';
+        MealsDB_Logger::error(sprintf('[MealsDB Rates] set_default_rate %s failed for client_id=%d: %s', $what, (int) $result['client_id'], $error !== '' ? $error : 'unknown'));
+        MealsDB_Event_Log::record([
+            'severity' => 'error', 'category' => 'billing', 'subsystem' => 'client_rates',
+            'event' => 'rate.set_default_failed', 'outcome' => MealsDB_Event_Log::OUTCOME_FAILED,
+            'message' => sprintf('Default rate not saved for client %d: %s failed.', (int) $result['client_id'], $what),
+            'context' => ['client_id' => (int) $result['client_id'], 'db_error' => $error],
+        ]);
         return $result;
     }
 

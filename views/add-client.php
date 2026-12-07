@@ -6,6 +6,8 @@ MealsDB_Permissions::enforce();
 // On submission, validate and save
 $errors = [];
 $warnings = [];
+$post_save_errors = [];
+$post_save_notices = [];
 $success = false;
 $form_values = [];
 $resumed_draft_id = 0;
@@ -73,6 +75,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $success = true;
                 $form_values = [];
                 $resumed_draft_id = 0;
+                // K24 ITEM 2: the client is saved; the default rate is written
+                // after it and can fail on its own (shown as a separate error).
+                $rate_messages     = MealsDB_Client_Form::last_rate_messages();
+                $post_save_errors  = $rate_messages['errors'];
+                $post_save_notices = $rate_messages['notices'];
             } else {
                 // Field-attributed message when the repository identified the
                 // offending column (directive GUI-F3F5 STEP 3); generic

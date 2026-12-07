@@ -5,6 +5,8 @@ MealsDB_Permissions::enforce();
 
 $errors = [];
 $warnings = [];
+$post_save_errors = [];
+$post_save_notices = [];
 $success = false;
 $form_values = [];
 $client_id = isset($_GET['client_id']) ? intval($_GET['client_id']) : 0;
@@ -42,6 +44,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $updated = MealsDB_Client_Form::update($client_id, $_POST);
         if ($updated) {
             $success = __('Client updated successfully.', 'meals-db');
+            // K24 ITEM 2: default-rate outcome (written after the client).
+            $rate_messages     = MealsDB_Client_Form::last_rate_messages();
+            $post_save_errors  = $rate_messages['errors'];
+            $post_save_notices = $rate_messages['notices'];
             $refreshed = MealsDB_Client_Form::load_client($client_id);
             if (is_array($refreshed) && !empty($refreshed)) {
                 $form_values = $refreshed;

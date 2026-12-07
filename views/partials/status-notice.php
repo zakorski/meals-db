@@ -38,3 +38,28 @@ if (!empty($warnings)) :
         </ul>
     </div>
 <?php endif;
+
+// K24 ITEM 2: messages from a step that runs AFTER a successful client save
+// (the default rate). Rendered independently of the success notice above:
+// "client saved" and "but its rate was not" are both true at once.
+if (!empty($post_save_errors)) :
+    ?>
+    <div class="notice notice-error">
+        <ul>
+            <?php foreach ((array) $post_save_errors as $post_save_error) : ?>
+                <li><?php echo esc_html($post_save_error); ?></li>
+            <?php endforeach; ?>
+        </ul>
+    </div>
+<?php endif;
+
+if (!empty($post_save_notices)) :
+    ?>
+    <div class="notice notice-warning">
+        <ul>
+            <?php foreach ((array) $post_save_notices as $post_save_notice) : ?>
+                <li><?php echo esc_html($post_save_notice); ?></li>
+            <?php endforeach; ?>
+        </ul>
+    </div>
+<?php endif;

@@ -2446,6 +2446,41 @@ class MealsDB_Admin_UI {
             },
         ];
 
+        // K24 ITEM 2: "Default rate ($/meal)" — the client's is_default = 1
+        // meals_client_rates row, the rate billing reads. SDNB / Veteran only
+        // (row-level data-client-type: the JS hides AND disables it for
+        // Private, so a Private save never posts it). Prefill: the value the
+        // operator just posted (a rejected value is redisplayed), else the
+        // stored default row on edit. With no default row the field is blank
+        // and the program rate the client currently bills at is shown beside
+        // it, from the same rule billing uses.
+        $default_rate_current = ($form_mode === 'edit' && $client_id > 0 && class_exists('MealsDB_Client_Rates'))
+            ? MealsDB_Client_Rates::get_default_rate($client_id)
+            : null;
+        if (array_key_exists('default_rate', $form_values)) {
+            $default_rate_value = (string) $form_values['default_rate'];
+        } else {
+            $default_rate_value = is_array($default_rate_current) ? (string) $default_rate_current['rate'] : '';
+        }
+        $default_rate_note = '';
+        if ($default_rate_current === false) {
+            $default_rate_note = __('The current default rate could not be read. Reload before changing it.', 'meals-db');
+        } elseif ($form_mode === 'edit' && $client_id > 0 && $default_rate_current === null
+            && class_exists('MealsDB_Client_Rates') && MealsDB_Client_Rates::is_billed_type($client_type)) {
+            $zone = trim((string) ($form_values['delivery_area_zone'] ?? ''));
+            $default_rate_note = sprintf(
+                /* translators: %s: per-meal program rate, e.g. 11.31 */
+                __('No default rate: currently bills at the program rate, $%s/meal.', 'meals-db'),
+                MealsDB_Money::format(MealsDB_Money::to_cents(
+                    MealsDB_WC_Order_Query::program_fallback_rate($client_type, $zone !== '' ? $zone : null)
+                ))
+            );
+        } elseif ($form_mode === 'add') {
+            // Blank is legitimate on create: K22's nightly fills a default row
+            // from the WordPress basic_cost if one is usable.
+            $default_rate_note = __('Leave blank to take the rate from WordPress (basic_cost) overnight, or bill at the program rate if there is none.', 'meals-db');
+        }
+
         $service_delivery_fields = [
             static function (array $client) {
                 ?>
@@ -2468,6 +2503,20 @@ class MealsDB_Admin_UI {
                 <tr>
                     <th><label for="delivery_fee"><?php esc_html_e('Delivery Fee', 'meals-db'); ?></label></th>
                     <td><input type="text" name="delivery_fee" id="delivery_fee" class="regular-text" value="<?php echo esc_attr($client['delivery_fee'] ?? ''); ?>" /></td>
+                </tr>
+                <?php
+            },
+            static function (array $client) use ($default_rate_value, $default_rate_note) {
+                ?>
+                <tr data-client-type="sdnb,veteran">
+                    <th><label for="default_rate"><?php esc_html_e('Default rate ($/meal)', 'meals-db'); ?></label></th>
+                    <td>
+                        <input type="text" name="default_rate" id="default_rate" class="small-text" inputmode="decimal" value="<?php echo esc_attr($default_rate_value); ?>" />
+                        <?php if ($default_rate_note !== '') : ?>
+                            <span class="description"><?php echo esc_html($default_rate_note); ?></span>
+                        <?php endif; ?>
+                        <p class="description"><?php esc_html_e('Changes future invoices only. Existing orders and finalized invoices keep their amounts.', 'meals-db'); ?></p>
+                    </td>
                 </tr>
                 <?php
             },

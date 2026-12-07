@@ -108,6 +108,12 @@ class MealsDB_Client_Form {
         'resume_draft',
         'draft_id',
         'client_id',
+        // K24 ITEM 2: the "Default rate ($/meal)" field. NOT a meals_clients
+        // column — it is the client's is_default = 1 meals_client_rates row,
+        // written after the client by MealsDB_Client_Rates::set_default_rate()
+        // (see apply_default_rate()). Stripped here so the column whitelist
+        // neither rejects it as unknown nor ever writes it to meals_clients.
+        'default_rate',
     ];
 
 
@@ -244,6 +250,7 @@ class MealsDB_Client_Form {
         'allowance_sides'                => 'Sides Allowance',
         'diet_concerns'                  => 'Diet Concerns',
         'client_comments'                => 'Client Comments',
+        'default_rate'                   => 'Default rate ($/meal)',
     ];
 
     /**
@@ -601,6 +608,18 @@ class MealsDB_Client_Form {
             }
         }
 
+        // K24 ITEM 2: the client's default rate. Validated here (the single
+        // validation pipeline) and re-checked by save()/update() before any
+        // write. The raw input is carried in 'sanitized' so a rejected value
+        // is redisplayed rather than silently replaced by the stored rate.
+        if (array_key_exists('default_rate', $data)) {
+            $sanitized['default_rate'] = self::raw_default_rate_input($data['default_rate']);
+            $rate_change = self::resolve_default_rate_change($data, $ignore_client_id);
+            if ($rate_change['action'] === 'error') {
+                $record_format_error('default_rate', $rate_change['error']);
+            }
+        }
+
         // Unique field checks. check_unique_fields() now returns HARD conflicts
         // only (vet_health_card / delivery_initials). individual_id and
         // requisition_id duplicates are non-blocking WARNINGS per directive
@@ -883,6 +902,7 @@ class MealsDB_Client_Form {
      * @return bool
      */
     public static function save(array $data): bool {
+        self::reset_rate_messages();
         if (!self::is_authorized_to_modify_clients()) {
             return false;
         }
@@ -950,6 +970,18 @@ class MealsDB_Client_Form {
 
         $sanitized = self::apply_insert_defaults($sanitized);
 
+        // K24 ITEM 2: decide the default-rate change BEFORE the client is
+        // written. An invalid value rejects the whole save (validate() has
+        // already surfaced it to a form caller; this re-check covers callers
+        // that skip validate()). Only a DB failure of the rate write itself,
+        // AFTER the client exists, leaves the client saved without its rate.
+        $rate_change = self::resolve_default_rate_change($data, null);
+        if ($rate_change['action'] === 'error') {
+            self::$last_save_error = $rate_change['error'];
+            error_log('[MealsDB] Save aborted: invalid default rate.');
+            return false;
+        }
+
         $encrypted = $sanitized;
         if (!self::ensure_index_columns_exist()) {
             // Part C: this is now reached ONLY when a hash COLUMN is structurally
@@ -1015,9 +1047,16 @@ class MealsDB_Client_Form {
             self::$last_save_error = self::describe_write_failure(
                 MealsDB_Clients_Repository::last_failed_column()
             );
+            return false;
         }
 
-        return $created;
+        // K24 ITEM 2: client first, then its rate. The client stays saved
+        // whatever happens here; a failure is reported via last_rate_messages().
+        if ($rate_change['action'] === 'set') {
+            self::apply_default_rate((int) $repository->last_insert_id(), (int) $rate_change['cents']);
+        }
+
+        return true;
     }
 
     /**
@@ -1130,6 +1169,7 @@ class MealsDB_Client_Form {
      * @return bool
      */
     public static function update(int $client_id, array $data): bool {
+        self::reset_rate_messages();
         if (!self::is_authorized_to_modify_clients()) {
             return false;
         }
@@ -1192,6 +1232,14 @@ class MealsDB_Client_Form {
         if ($sanitized === null) {
             self::$last_save_error = __('Delivery area does not match any configured delivery zone.', 'meals-db');
             error_log('[MealsDB] Update aborted: unresolvable delivery zone.');
+            return false;
+        }
+
+        // K24 ITEM 2: see save(). Decided before the client row is written.
+        $rate_change = self::resolve_default_rate_change($data, $client_id);
+        if ($rate_change['action'] === 'error') {
+            self::$last_save_error = $rate_change['error'];
+            error_log('[MealsDB] Update aborted: invalid default rate.');
             return false;
         }
 
@@ -1267,9 +1315,210 @@ class MealsDB_Client_Form {
             self::$last_save_error = self::describe_write_failure(
                 MealsDB_Clients_Repository::last_failed_column()
             );
+            return false;
         }
 
-        return $updated;
+        // K24 ITEM 2: after the client row, so set_default_rate() sees the
+        // client_type this save just wrote.
+        if ($rate_change['action'] === 'set') {
+            self::apply_default_rate($client_id, (int) $rate_change['cents']);
+        }
+
+        return true;
+    }
+
+    // ------------------------------------------------------------------
+    // K24 ITEM 2: client default rate
+    // ------------------------------------------------------------------
+
+    /** @var string[] Post-save rate errors (client saved, rate not). */
+    private static $last_rate_errors = [];
+
+    /** @var string[] Post-save rate notices (e.g. unfinalized drafts). */
+    private static $last_rate_notices = [];
+
+    /**
+     * Messages from the default-rate step of the most recent save()/update().
+     * The client itself was saved when these are set; 'errors' means the
+     * RATE was not.
+     *
+     * @return array{errors: string[], notices: string[]}
+     */
+    public static function last_rate_messages(): array {
+        return ['errors' => self::$last_rate_errors, 'notices' => self::$last_rate_notices];
+    }
+
+    private static function reset_rate_messages(): void {
+        self::$last_rate_errors  = [];
+        self::$last_rate_notices = [];
+    }
+
+    /** @param mixed $value */
+    private static function raw_default_rate_input($value): string {
+        if (!is_scalar($value)) {
+            return '';
+        }
+        $value = (string) $value;
+        if (function_exists('wp_unslash')) {
+            $value = (string) wp_unslash($value);
+        }
+        return trim($value);
+    }
+
+    /**
+     * Classify an entered default rate against the client's current one.
+     * Pure.
+     *
+     * @param string   $raw           The posted value (any whitespace).
+     * @param int|null $current_cents The current default row's rate, or null
+     *                                when the client has none.
+     * @return array{action: string, cents: ?int, error: string}
+     *         action 'none' (blank on an unrated client, or the same amount),
+     *         'set' (cents is the new rate) or 'error' (error is the message).
+     */
+    public static function evaluate_default_rate_input(string $raw, ?int $current_cents): array {
+        $none  = ['action' => 'none', 'cents' => null, 'error' => ''];
+        $error = static function (string $message): array {
+            return ['action' => 'error', 'cents' => null, 'error' => $message];
+        };
+        $value = trim($raw);
+
+        if ($value === '') {
+            return $current_cents === null
+                ? $none
+                : $error(__('A rated client cannot be made unrated here.', 'meals-db'));
+        }
+        if (preg_match('/^\d+\.\d{3,}$/', $value)) {
+            return $error(__('Default rate ($/meal) can have at most 2 decimal places.', 'meals-db'));
+        }
+        // Plain non-negative decimal only, as evaluate_basic_cost(): no sign,
+        // currency symbol, separator or exponent. The length bound keeps a
+        // digit string far outside the window away from to_cents().
+        if (strlen($value) > 12 || !preg_match('/^\d+(\.\d{1,2})?$/', $value)) {
+            return $error(__('Default rate ($/meal) must be a number, for example 11.40.', 'meals-db'));
+        }
+        $cents = MealsDB_Money::to_cents($value);
+        if ($cents < MealsDB_Client_Rates::MIN_RATE_CENTS || $cents > MealsDB_Client_Rates::MAX_RATE_CENTS) {
+            return $error(sprintf(
+                /* translators: 1: minimum rate, 2: maximum rate */
+                __('Default rate ($/meal) must be between $%1$s and $%2$s.', 'meals-db'),
+                MealsDB_Money::format(MealsDB_Client_Rates::MIN_RATE_CENTS),
+                MealsDB_Money::format(MealsDB_Client_Rates::MAX_RATE_CENTS)
+            ));
+        }
+        if ($current_cents !== null && $cents === $current_cents) {
+            // "11.4" over a stored 11.40 is not a change.
+            return $none;
+        }
+        return ['action' => 'set', 'cents' => $cents, 'error' => ''];
+    }
+
+    /**
+     * Decide what the submission asks of the client's default rate.
+     *
+     * No action when the field was not posted (the JS disables it for
+     * Private, so it never posts) or the client type being saved is not
+     * SDNB / Veteran: a Private client's rate never reaches an invoice, so a
+     * crafted value is ignored here and refused again by set_default_rate().
+     *
+     * @param array<string, mixed> $data      The raw submission.
+     * @param int|null             $client_id Existing client (edit), or null (add).
+     * @return array{action: string, cents: ?int, error: string}
+     */
+    private static function resolve_default_rate_change(array $data, ?int $client_id): array {
+        $none = ['action' => 'none', 'cents' => null, 'error' => ''];
+        if (!array_key_exists('default_rate', $data)) {
+            return $none;
+        }
+
+        $type = array_key_exists('client_type', $data) && is_scalar($data['client_type'])
+            ? trim((string) $data['client_type'])
+            : self::stored_client_type((int) $client_id);
+        if (!MealsDB_Client_Rates::is_billed_type($type)) {
+            return $none;
+        }
+
+        $current = null;
+        if ($client_id !== null && $client_id > 0) {
+            $current = MealsDB_Client_Rates::get_default_rate($client_id);
+            if ($current === false) {
+                // Never treat an unreadable rate as "unrated": that would
+                // accept a blank and offer to create a second default row.
+                return ['action' => 'error', 'cents' => null,
+                    'error' => __('The client\'s current default rate could not be read. Try again.', 'meals-db')];
+            }
+        }
+
+        return self::evaluate_default_rate_input(
+            self::raw_default_rate_input($data['default_rate']),
+            is_array($current) ? (int) $current['cents'] : null
+        );
+    }
+
+    private static function stored_client_type(int $client_id): string {
+        global $wpdb;
+        if ($client_id <= 0 || !$wpdb) {
+            return '';
+        }
+        $table = str_replace('`', '``', MealsDB_DB::get_table_name(MealsDB_Tables::CLIENTS));
+        return (string) $wpdb->get_var($wpdb->prepare(
+            "SELECT client_type FROM `{$table}` WHERE client_id = %d LIMIT 1",
+            $client_id
+        ));
+    }
+
+    /**
+     * Write the rate through the single write path and turn the outcome into
+     * operator messages. The client row is already saved.
+     */
+    private static function apply_default_rate(int $client_id, int $cents): void {
+        $outcome = $client_id > 0
+            ? MealsDB_Client_Rates::set_default_rate($client_id, $cents)
+            : ['status' => MealsDB_Client_Rates::STATUS_ERROR, 'client_id' => 0];
+
+        $status = (string) $outcome['status'];
+        if ($status === MealsDB_Client_Rates::STATUS_UNCHANGED) {
+            return;
+        }
+        if ($status !== MealsDB_Client_Rates::STATUS_CREATED && $status !== MealsDB_Client_Rates::STATUS_UPDATED) {
+            self::$last_rate_errors[] = sprintf(
+                /* translators: %s: the rate that was entered */
+                __('The client was saved, but the default rate ($%s/meal) was NOT saved. Re-enter it and save again; if this repeats, check the Event Log.', 'meals-db'),
+                MealsDB_Money::format($cents)
+            );
+            return;
+        }
+
+        $type   = self::stored_client_type($client_id);
+        $months = MealsDB_Client_Rates::unfinalized_draft_months($type);
+        $notice = self::draft_months_notice(is_array($months) ? $months : []);
+        if ($notice !== '') {
+            self::$last_rate_notices[] = $notice;
+        }
+    }
+
+    /**
+     * "Unfinalized invoice drafts exist for: Oct 2026, Nov 2026. …" for the
+     * given 'Y-m' months, or '' when there are none. Pure.
+     *
+     * @param string[] $months
+     */
+    public static function draft_months_notice(array $months): string {
+        $labels = [];
+        foreach ($months as $month) {
+            if (!preg_match('/^(\d{4})-(\d{2})$/', (string) $month, $m)) {
+                continue;
+            }
+            $labels[] = gmdate('M Y', gmmktime(0, 0, 0, (int) $m[2], 1, (int) $m[1]));
+        }
+        if ($labels === []) {
+            return '';
+        }
+        return sprintf(
+            /* translators: %s: comma-separated billing months, e.g. "Oct 2026, Nov 2026" */
+            __('Unfinalized invoice drafts exist for: %s. Regenerating them will bill this client at the new rate. Finalized invoices are not affected.', 'meals-db'),
+            implode(', ', array_unique($labels))
+        );
     }
 
     /**

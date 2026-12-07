@@ -584,14 +584,25 @@ class MealsDB_WC_Order_Query {
      * Never returns a silent 0 for a recognised type.
      */
     private function resolve_program_rate(string $client_type, ?string $zone, int $client_id): float {
+        if (strtoupper(trim($client_type)) === 'SDNB' && ($zone === null || $zone === '')) {
+            // Missing zone on an SDNB client defaults to urban — surface it, don't hide it.
+            error_log('[MealsDB Rate] SDNB client ' . $client_id . ' has no delivery_area_zone; defaulting to URBAN rate.');
+        }
+        return self::program_fallback_rate($client_type, $zone);
+    }
+
+    /**
+     * The program rate a client with NO default meals_client_rates row bills
+     * at — the logic behind resolve_program_rate(), without its billing-time
+     * log line. Public so the client editor (K24 ITEM 2) can show "currently
+     * bills at" beside a blank Default rate field without a second copy of
+     * this rule. Pure apart from the Definitions / constants reads.
+     */
+    public static function program_fallback_rate(string $client_type, ?string $zone): float {
         $type = strtoupper(trim($client_type));
 
         if ($type === 'SDNB') {
             $rural = MealsDB_Operational_Constants::is_rural_zone($zone);
-            if ($zone === null || $zone === '') {
-                // Missing zone on an SDNB client defaults to urban — surface it, don't hide it.
-                error_log('[MealsDB Rate] SDNB client ' . $client_id . ' has no delivery_area_zone; defaulting to URBAN rate.');
-            }
             return MealsDB_Operational_Constants::get_sdnb_main_rate('primary', $rural);
         }
 
