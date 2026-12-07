@@ -652,7 +652,9 @@ class MealsDB_Ajax_Invoice_Draft {
      */
     private static function classify_field(string $field): string {
         $f = strtolower($field);
-        if (preg_match('/(mains|sides|count|weeks|quantity|_qty)/', $f)) {
+        // 'units' (K24 ITEM 4): the SDNB new-portal grid edits bill_units, a
+        // meal count; without it the field would fall through to free text.
+        if (preg_match('/(mains|sides|count|weeks|quantity|_qty|units)/', $f)) {
             return 'count';
         }
         // 'hst' is listed explicitly so a *_hst money field classifies as money —

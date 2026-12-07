@@ -79,7 +79,12 @@ chk_true(is_array($np), 'new-portal has a curated map');
 $npf = [];
 foreach ((array) $np as $c) { $npf[$c['field']] = $c['type']; }
 chk($npf['client'] ?? null,             'identity-name',     'new-portal: client identity-name');
-chk($npf['allocated_mains'] ?? null,    'input-int',         'new-portal: Units (allocated_mains) is input-int');
+// K24 ITEM 4: Units binds to bill_units (billed_meals), falling back to
+// allocated_mains on a pre-K24 draft row that has no bill_units.
+chk($npf['bill_units'] ?? null,         'input-int',         'new-portal: Units (bill_units) is input-int');
+chk(isset($npf['allocated_mains']),     false,               'new-portal: Units no longer binds to allocated_mains');
+$units_col = array_values(array_filter((array) $np, static function ($c) { return $c['field'] === 'bill_units'; }))[0] ?? [];
+chk($units_col['fallback_field'] ?? null, 'allocated_mains', 'new-portal: Units falls back to allocated_mains for pre-K24 rows');
 chk($npf['resolved_rate'] ?? null,      'input-money',       'new-portal: Rate is input-money');
 chk($npf['contribution_cents'] ?? null, 'input-money-cents', 'new-portal: Contribution edited dollars→cents');
 chk($npf['tax_cents'] ?? null,          'input-money-cents', 'new-portal: Tax edited dollars→cents');

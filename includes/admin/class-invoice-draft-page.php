@@ -740,6 +740,12 @@ class MealsDB_Invoice_Draft_Page {
 
             case 'input-int':
             case 'input-money':
+                // A column may name a fallback for rows that predate its field
+                // (K24 ITEM 4: bill_units -> allocated_mains), so the cell shows
+                // and edits the field the serializer actually reads for that row.
+                if (isset($col['fallback_field']) && !array_key_exists($field, $row)) {
+                    $field = (string) $col['fallback_field'];
+                }
                 $val     = $row[$field] ?? null;
                 $display = ($type === 'input-money')
                     ? number_format((float) $val, 2, '.', '')
@@ -927,7 +933,11 @@ class MealsDB_Invoice_Draft_Page {
             return [
                 ['field' => 'client',                  'label' => __('Client', 'meals-db'),             'type' => 'identity-name'],
                 ['field' => 'sdnb_service_request_id', 'label' => __('Service Request ID', 'meals-db'), 'type' => 'identity'],
-                ['field' => 'allocated_mains',         'label' => __('Units', 'meals-db'),              'type' => 'input-int'],
+                // K24 ITEM 4: Units is what the CSV bills — bill_units
+                // (billed_meals(): max(mains, sides) for a two-course client).
+                // A draft generated before K24 has no bill_units; its rows
+                // fall back to allocated_mains, which is what they bill.
+                ['field' => 'bill_units',              'label' => __('Units', 'meals-db'),              'type' => 'input-int', 'fallback_field' => 'allocated_mains'],
                 ['field' => 'resolved_rate',           'label' => __('Rate', 'meals-db'),               'type' => 'input-money'],
                 ['field' => 'contribution_cents',      'label' => __('Contribution', 'meals-db'),       'type' => 'input-money-cents'],
                 ['field' => 'tax_cents',               'label' => __('Tax', 'meals-db'),                'type' => 'input-money-cents'],

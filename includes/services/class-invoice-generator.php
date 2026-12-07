@@ -126,7 +126,9 @@ class MealsDB_Invoice_Generator {
      *   resolved_rate (float), allocated_mains (int), allocated_tax_sides (int),
      *   allocated_nontax_sides (int), allocated_sides (int),
      *   contribution_cents (int) — summed from monthly orders' product-5675 line items,
-     *   basic_cents (int), tax_cents (int) — HST per the rate tier when applicable.
+     *   basic_cents (int), tax_cents (int) — HST per the rate tier when applicable,
+     *   two_course (bool, SDNB rows only — K24 ITEM 4; basic_cents bills
+     *   billed_meals() of the row).
      */
     private static function get_phase2_billing_data(array $client_rows, string $billing_month): array {
         if (empty($client_rows) || !preg_match('/^\d{4}-\d{2}$/', $billing_month)) {
@@ -211,10 +213,26 @@ class MealsDB_Invoice_Generator {
             // proration by analogy with the allowance; it does not apply here.
             $contribution_cents = MealsDB_Money::to_cents($client['client_contribution'] ?? 0);
 
-            // Basic = allocated_units × rate. "Allocated units" = mains for
-            // most clients; legacy two-line splitting may include sides on
-            // line 1 / line 2 — that lives downstream in split_into_invoice_lines.
-            $basic_cents = MealsDB_Money::multiply($allocated_mains, $resolved_rate);
+            // DIRECTIVE K24 ITEM 4: an SDNB client with a sides allowance is a
+            // TWO-COURSE client and is billed per meal = max(mains, sides); a
+            // main-only SDNB client (and every VAC row, which carries no
+            // two_course key) is billed per main. billed_meals() is the ONE
+            // definition of that quantity.
+            $is_sdnb    = strtoupper((string) ($client['client_type'] ?? '')) === 'SDNB';
+            $two_course = $is_sdnb && (int) ($client['allowance_sides'] ?? 0) > 0;
+            $billing_row = [
+                'allocated_mains'        => $allocated_mains,
+                'allocated_tax_sides'    => $allocated_tax_sides,
+                'allocated_nontax_sides' => $allocated_nontax_sides,
+            ];
+            if ($is_sdnb) {
+                $billing_row['two_course'] = $two_course;
+            }
+
+            // Basic = billed meals × rate. Legacy two-line splitting of a
+            // main-only client may put sides on line 2 — that lives downstream
+            // in split_into_invoice_lines.
+            $basic_cents = MealsDB_Money::multiply(self::billed_meals($billing_row), $resolved_rate);
 
             // HST: taxable sides only, at the pre-tax side rate × the
             // WC-sourced HST rate. Mains are never taxed. Side rate is
@@ -260,6 +278,9 @@ class MealsDB_Invoice_Generator {
                 'basic_cents'            => $basic_cents,
                 'tax_cents'              => $tax_cents,
             ]);
+            if ($is_sdnb) {
+                $out[$cid]['two_course'] = $two_course;
+            }
         }
 
         if (!empty($sdnb_missing_zone) && class_exists('MealsDB_Event_Log')) {
@@ -284,6 +305,32 @@ class MealsDB_Invoice_Generator {
     // contribution now comes exclusively from meals_clients.client_contribution;
     // leaving a second, order-based path present is how this class of defect
     // returns, so it is removed rather than left dangling.
+
+    /**
+     * The number of meals an SDNB row bills (DIRECTIVE K24 ITEM 4) — the ONE
+     * definition; every SDNB consumer of a billed quantity calls this.
+     *
+     *   two_course === true  -> max(allocated_mains,
+     *                               allocated_tax_sides + allocated_nontax_sides)
+     *   anything else        -> allocated_mains
+     *
+     * A two-course client (meals_clients.allowance_sides > 0) is billed per
+     * MEAL: a main with its side is one meal, and so is a main alone or a side
+     * alone, so the count is whichever of mains / sides is larger. A main-only
+     * client is billed per main, as before. A row with no two_course key — a
+     * VAC row, or an SDNB draft row generated before K24 — bills mains, so old
+     * drafts serialize byte-identically. Pure.
+     *
+     * @param array<string, mixed> $row A phase-2 / draft row.
+     */
+    public static function billed_meals(array $row): int {
+        $mains = (int) ($row['allocated_mains'] ?? 0);
+        if (($row['two_course'] ?? null) !== true) {
+            return $mains;
+        }
+        $sides = (int) ($row['allocated_tax_sides'] ?? 0) + (int) ($row['allocated_nontax_sides'] ?? 0);
+        return max($mains, $sides);
+    }
 
     /**
      * Split a client's allowance row into one or two invoice lines.
@@ -312,6 +359,30 @@ class MealsDB_Invoice_Generator {
         $bill_tax_sides    = (int) $row['bill_tax_sides'];
         $bill_nontax_sides = (int) $row['bill_nontax_sides'];
         $client_contribution_cents = MealsDB_Money::to_cents($row['client_contribution'] ?? 0);
+
+        // DIRECTIVE K24 ITEM 4: a two-course client is ONE line — units =
+        // billed meals at the client's resolved rate, the contribution on it,
+        // HST on the actual taxable sides exactly as before (taxable sides ×
+        // side rate × HST rate), and no line 2. The main-only path below is
+        // unchanged.
+        if (!empty($row['two_course'])) {
+            $units = (int) ($row['bill_units'] ?? 0);
+            return [[
+                'service_id'                => $client['service_id'] ?? '',
+                'requisition_id'            => $client['requisition_id'] ?? '',
+                'individual_id'             => $client['individual_id'] ?? '',
+                'last_name'                 => $client['last_name'] ?? '',
+                'first_name'                => $client['first_name'] ?? '',
+                'units'                     => $units,
+                'unit_type'                 => 'Meal',
+                'rate'                      => $rate,
+                'basic_cost_cents'          => MealsDB_Money::multiply($units, $rate),
+                'client_contribution_cents' => $client_contribution_cents,
+                'tax_cents'                 => ($bill_tax_sides > 0)
+                    ? MealsDB_Money::percent_of(MealsDB_Money::multiply($bill_tax_sides, $side_rate), $hst_rate)
+                    : 0,
+            ]];
+        }
 
         // Line 1 calculations.
         $mains_on_line_1 = ($bill_sides == 0) ? $bill_mains : min($bill_mains, $bill_sides);
@@ -404,15 +475,24 @@ class MealsDB_Invoice_Generator {
      * count consistent with the line-1 gate (editing tax/nontax on the grid
      * would otherwise desync against a stale allocated_sides).
      *
-     * Returns null for a zero-mains row (matching the serializer's `continue`).
+     * Returns null for a row that bills no meals (matching the serializer's
+     * `continue`): for a main-only row that is a zero-mains row, as before;
+     * for a two-course row (K24 ITEM 4) it is one with no mains AND no sides
+     * — a sides-only two-course month (0 mains, 5 sides) bills 5 meals.
      */
     private static function adapt_sdnb_legacy_row(array $b): ?array {
-        if ((int) ($b['allocated_mains'] ?? 0) <= 0) {
+        $billed = self::billed_meals($b);
+        if ($billed <= 0) {
             return null;
         }
         $tax    = (int) ($b['allocated_tax_sides'] ?? 0);
         $nontax = (int) ($b['allocated_nontax_sides'] ?? 0);
         return [
+            // K24 ITEM 4: two_course routes split_into_invoice_lines to the
+            // single-line path, which bills bill_units. Absent (pre-K24 rows,
+            // main-only clients) -> the unchanged two-line logic.
+            'two_course'          => ($b['two_course'] ?? null) === true,
+            'bill_units'          => $billed,
             'client'              => $b,
             'resolved_rate'       => $b['resolved_rate'] ?? 0,
             'bill_mains'          => (int) $b['allocated_mains'],
@@ -432,7 +512,7 @@ class MealsDB_Invoice_Generator {
      * Each line carries split_into_invoice_lines' fields plus a 1-based
      * line_number and line_total_cents (= basic + tax − contribution, the same
      * per-line total the serializer sums for the header). Returns [] for a
-     * zero-mains row.
+     * row that bills no meals (adapt_sdnb_legacy_row).
      *
      * @return array<int,array> ordered list of line arrays.
      */
@@ -456,8 +536,10 @@ class MealsDB_Invoice_Generator {
      * K17: the invoice grand total in integer cents for a draft's `current`
      * rows, reusing the EXACT per-row/per-line computations the serializers sum
      * for the header — so the receivables-ledger program charge equals precisely
-     * what the finalized invoice bills. VAC = Σ vac_total_cents; SDNB = Σ
-     * line_total_cents (basic + tax − contribution) over both invoice lines.
+     * what the finalized invoice bills. VAC = Σ vac_total_cents; SDNB legacy =
+     * Σ line_total_cents (basic + tax − contribution) over its 1–2 invoice
+     * lines; SDNB new portal = Σ (units × rate + tax − contribution) over the
+     * CSV's rows (K24 ITEM 4).
      *
      * @param string $pipeline PIPELINE_VAC | PIPELINE_SDNB_LEGACY | PIPELINE_SDNB_NEW
      * @param array<int|string, array<string,mixed>> $current
@@ -472,8 +554,29 @@ class MealsDB_Invoice_Generator {
             }
             return $total;
         }
-        // Both SDNB pipelines bill through the same line math (only the CSV
-        // shape differs); recompute_sdnb_legacy_lines is the single source of
+        if ($pipeline === 'sdnb_new_portal') {
+            // K24 ITEM 4: the new-portal CSV is ONE row per client — units ×
+            // rate, with the tax and contribution as separate fields (the
+            // portal does the arithmetic). The total is exactly what that CSV
+            // bills, row for row, through the serializer's own units rule.
+            // (Before K24 this summed the LEGACY line split, which for a
+            // client with more sides than mains added a line 2 the portal CSV
+            // never carried.)
+            foreach ($current as $row) {
+                if (!is_array($row)) {
+                    continue;
+                }
+                $units = self::sdnb_new_portal_units($row);
+                if ($units <= 0) {
+                    continue; // the serializer skips it — nothing billed
+                }
+                $total += MealsDB_Money::multiply($units, (float) ($row['resolved_rate'] ?? 0))
+                    + (int) ($row['tax_cents'] ?? 0)
+                    - (int) ($row['contribution_cents'] ?? 0);
+            }
+            return $total;
+        }
+        // SDNB legacy: recompute_sdnb_legacy_lines is the single source of
         // truth the serializer's header sum uses.
         foreach ($current as $row) {
             if (!is_array($row)) {
@@ -675,7 +778,8 @@ class MealsDB_Invoice_Generator {
 
     /**
      * SDNB legacy (zone-based) clients: query, pre-rebuild dirty months,
-     * decrypt PII fields the generator reads.
+     * decrypt PII fields the generator reads. allowance_sides marks a
+     * two-course client (K24 ITEM 4).
      *
      * @return array Decrypted client rows (DB-side column names).
      */
@@ -683,7 +787,7 @@ class MealsDB_Invoice_Generator {
         $clients_table = MealsDB_DB::get_table_name(MealsDB_Tables::CLIENTS);
         $sql = "SELECT client_id, wp_user_id, first_name, last_name, client_type, service_id, requisition_id,
                     individual_id, individual_id_index, client_contribution, delivery_area_zone,
-                    default_rate_id
+                    default_rate_id, allowance_sides
              FROM `{$clients_table}`
              WHERE client_type = %s AND use_legacy_billing = 1
                AND delivery_area_zone = %s AND active = 1 AND wp_user_id > 0";
@@ -712,14 +816,15 @@ class MealsDB_Invoice_Generator {
      * SDNB new-portal clients: query and pre-rebuild dirty months. No PII
      * decryption — the new-portal CSV reads no encrypted columns directly.
      * delivery_area_zone is selected so get_phase2_billing_data resolves the
-     * correct urban/rural side rate for HST (LB-7).
+     * correct urban/rural side rate for HST (LB-7); allowance_sides so it can
+     * tell a two-course client (K24 ITEM 4).
      *
      * @return array Client rows (DB-side column names).
      */
     private static function collect_sdnb_new_portal_client_rows(string $start_date): array {
         $clients_table = MealsDB_DB::get_table_name(MealsDB_Tables::CLIENTS);
         $sql = "SELECT client_id, wp_user_id, first_name, last_name, client_type, sdnb_service_request_id,
-                    client_contribution, default_rate_id, delivery_area_zone
+                    client_contribution, default_rate_id, delivery_area_zone, allowance_sides
              FROM `{$clients_table}`
              WHERE client_type = %s AND use_legacy_billing = 0
                AND active = 1 AND wp_user_id > 0";
@@ -896,7 +1001,15 @@ class MealsDB_Invoice_Generator {
             return [];
         }
         $billing_month = substr($start_date, 0, 7);
-        return self::get_phase2_billing_data($client_rows, $billing_month);
+        $rows = self::get_phase2_billing_data($client_rows, $billing_month);
+        // K24 ITEM 4: the units the portal CSV bills, frozen on the row (and
+        // editable on the draft grid's "Units" column). billed_meals() is the
+        // one rule: max(mains, sides) for a two-course client, else mains.
+        foreach ($rows as &$row) {
+            $row['bill_units'] = self::billed_meals($row);
+        }
+        unset($row);
+        return $rows;
     }
 
     /**
@@ -1139,6 +1252,20 @@ class MealsDB_Invoice_Generator {
     }
 
     /**
+     * The "No. Of Units" the new-portal CSV bills for one row (K24 ITEM 4):
+     * bill_units when the row has it (set at build time from billed_meals(),
+     * operator-editable on the grid), else allocated_mains — a draft row
+     * generated before K24 has no bill_units and serializes exactly as
+     * before. Shared by serialize_sdnb_new_portal and draft_grand_total_cents
+     * so the ledger charge equals the CSV.
+     */
+    private static function sdnb_new_portal_units(array $b): int {
+        return array_key_exists('bill_units', $b)
+            ? (int) $b['bill_units']
+            : (int) ($b['allocated_mains'] ?? 0);
+    }
+
+    /**
      * Pure serializer for the SDNB new-portal CSV (INV-DRAFT-3 Step 1).
      * Takes phase-2 rows (build or a draft's edited `current`) → CSV string.
      * NO DB access, NO finalize — byte-identical to the pre-refactor output
@@ -1166,8 +1293,8 @@ class MealsDB_Invoice_Generator {
             if (!is_array($b)) {
                 continue;
             }
-            $allocated_mains = (int) ($b['allocated_mains'] ?? 0);
-            if ($allocated_mains <= 0) {
+            $units = self::sdnb_new_portal_units($b);
+            if ($units <= 0) {
                 continue; // Skip zero-meal rows; nothing to bill.
             }
 
@@ -1182,7 +1309,7 @@ class MealsDB_Invoice_Generator {
                 'Meal Services - Services de repas',
                 $b['sdnb_service_request_id'] ?? '',
                 $client_name,
-                $allocated_mains,
+                $units,
                 'Meal',
                 number_format((float) ($b['resolved_rate'] ?? 0), 2, '.', ''),
                 '', // Kilometres
