@@ -489,9 +489,19 @@ class MealsDB_Client_Rates {
 
     /**
      * Point meals_clients.default_rate_id at the default row when it does not
-     * already. A failed link is degraded, not failed: billing reads the
-     * is_default = 1 row, so the rate itself is in force — only Quick Order's
-     * preselect pointer is stale (same reasoning as ensure_default_for_client).
+     * already.
+     *
+     * The pointer is what billing reads FIRST: get_phase2_billing_data()
+     * passes default_rate_id to MealsDB_WC_Order_Query::resolve_rate_for_order(),
+     * which bills the row that rate_id names (for this client) and falls back
+     * to the is_default = 1 row only when that lookup finds nothing (no
+     * pointer, or a pointer naming a missing row or another client's).
+     *
+     * So a failed link is FAILED, not degraded (K24.1): the default row holds
+     * the operator's rate, but billing stays on whatever row the stale pointer
+     * names until the next successful link, and can bill the wrong rate. (This
+     * method's docblock previously claimed billing reads the is_default = 1
+     * row, and logged the failure as degraded on that basis; it does not.)
      */
     private static function link_default_rate(int $client_id, int $rate_id, int $current_pointer): void {
         global $wpdb;
@@ -509,7 +519,7 @@ class MealsDB_Client_Rates {
             MealsDB_Logger::error(sprintf('[MealsDB Rates] default_rate_id link failed for client_id=%d rate_id=%d: %s', $client_id, $rate_id, (string) $wpdb->last_error));
             MealsDB_Event_Log::record([
                 'severity' => 'error', 'category' => 'billing', 'subsystem' => 'client_rates',
-                'event' => 'rate.default_link_failed', 'outcome' => MealsDB_Event_Log::OUTCOME_DEGRADED,
+                'event' => 'rate.default_link_failed', 'outcome' => MealsDB_Event_Log::OUTCOME_FAILED,
                 'message' => sprintf('Default rate row %d is set for client %d but default_rate_id was not updated.', $rate_id, $client_id),
                 'context' => ['client_id' => $client_id, 'rate_id' => $rate_id],
             ]);

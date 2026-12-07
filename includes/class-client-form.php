@@ -1373,8 +1373,9 @@ class MealsDB_Client_Form {
      * @param int|null $current_cents The current default row's rate, or null
      *                                when the client has none.
      * @return array{action: string, cents: ?int, error: string}
-     *         action 'none' (blank on an unrated client, or the same amount),
-     *         'set' (cents is the new rate) or 'error' (error is the message).
+     *         action 'none' (blank on an unrated client, or the same amount
+     *         — even one outside the window, K24.1), 'set' (cents is the new
+     *         rate) or 'error' (error is the message).
      */
     public static function evaluate_default_rate_input(string $raw, ?int $current_cents): array {
         $none  = ['action' => 'none', 'cents' => null, 'error' => ''];
@@ -1398,6 +1399,16 @@ class MealsDB_Client_Form {
             return $error(__('Default rate ($/meal) must be a number, for example 11.40.', 'meals-db'));
         }
         $cents = MealsDB_Money::to_cents($value);
+        // Unchanged is checked BEFORE the range (K24.1). The editor prefills
+        // the stored rate, so a client whose stored default is outside the
+        // window (production has a 0.00 and a 23455.00 left from before K22)
+        // failed EVERY save with the range error, even when the operator never
+        // touched the rate. Leaving a value alone is not entering it: only an
+        // actual change is range-checked. "11.4" over a stored 11.40 is not a
+        // change either.
+        if ($current_cents !== null && $cents === $current_cents) {
+            return $none;
+        }
         if ($cents < MealsDB_Client_Rates::MIN_RATE_CENTS || $cents > MealsDB_Client_Rates::MAX_RATE_CENTS) {
             return $error(sprintf(
                 /* translators: 1: minimum rate, 2: maximum rate */
@@ -1405,10 +1416,6 @@ class MealsDB_Client_Form {
                 MealsDB_Money::format(MealsDB_Client_Rates::MIN_RATE_CENTS),
                 MealsDB_Money::format(MealsDB_Client_Rates::MAX_RATE_CENTS)
             ));
-        }
-        if ($current_cents !== null && $cents === $current_cents) {
-            // "11.4" over a stored 11.40 is not a change.
-            return $none;
         }
         return ['action' => 'set', 'cents' => $cents, 'error' => ''];
     }

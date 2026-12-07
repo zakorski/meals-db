@@ -53,7 +53,7 @@ class wpdb {
     public $prefix = 'wp_'; public $insert_id = 0; public $last_error = '';
     public array $clients = []; public array $rates = []; public array $drafts = [];
     public array $audit = []; public array $events = [];
-    public bool $fail_rate_write = false; public bool $fail_rate_read = false;
+    public bool $fail_rate_write = false; public bool $fail_rate_read = false; public bool $fail_client_update = false;
     private array $prep = []; private int $next_client = 100; private int $next_rate = 1;
 
     public function prepare($sql, ...$args) {
@@ -153,6 +153,7 @@ class wpdb {
             return 1;
         }
         if (strpos($table, 'meals_clients') !== false) {
+            if ($this->fail_client_update) { $this->last_error = 'forced client update failure'; return false; }
             foreach ($this->clients as &$c) {
                 if ((int) $c['client_id'] === (int) $where['client_id']) { $c = array_merge($c, $data); }
             }
@@ -213,6 +214,30 @@ chk($e('   ', null)['action'] === 'none', 'blank on an unrated client: no action
 foreach (['abc', '$11.40', '11,40', '-11.40', '1e2', '11.', '.5'] as $bad) {
     $r = $e($bad, null);
     chk($r['action'] === 'error' && strpos($r['error'], 'must be a number') !== false, "non-numeric '$bad': rejected");
+}
+
+// K24.1: "unchanged" is decided BEFORE the range check. The editor prefills
+// the stored rate, so a stored default outside $1-$50 (production: 0.00 and
+// 23455.00) must not fail every save of that client.
+foreach ([['0.00', 0], ['0', 0], ['23455.00', 2345500]] as [$raw, $cur]) {
+    $r = $e($raw, $cur);
+    chk($r === ['action' => 'none', 'cents' => null, 'error' => ''], "K24.1: unchanged out-of-range '$raw' over $cur cents -> none");
+}
+$r = $e('0.50', 0);
+chk($r['action'] === 'error' && strpos($r['error'], 'between $1.00 and $50.00') !== false,
+    'K24.1: out-of-range stored -> another out-of-range value is still a range error');
+$r = $e('16.40', 0);
+chk($r === ['action' => 'set', 'cents' => 1640, 'error' => ''], 'K24.1: out-of-range stored -> valid value is set');
+$r = $e('23455.01', 2345500);
+chk($r['action'] === 'error' && strpos($r['error'], 'between') !== false, 'K24.1: a changed out-of-range value is still an error');
+// Unchanged behaviour: blank on a rated client and malformed input stay
+// errors even when the stored rate is out of range.
+chk($e('', 0)['error'] === 'A rated client cannot be made unrated here.', 'K24.1: blank over a stored 0.00 is still refused');
+$r = $e('0.000', 0);
+chk($r['action'] === 'error' && strpos($r['error'], 'at most 2 decimal') !== false, 'K24.1: 3 decimals over a stored 0.00 still rejected');
+foreach ([['abc', 0], ['23,455.00', 2345500], ['-0', 0]] as [$bad, $cur]) {
+    $r = $e($bad, $cur);
+    chk($r['action'] === 'error' && strpos($r['error'], 'must be a number') !== false, "K24.1: malformed '$bad' over an out-of-range stored rate still rejected");
 }
 
 // validate(): the error goes through the form's existing mechanism, and the
@@ -384,6 +409,34 @@ $db->seed_client(8, 'Veteran');
 $F::update(8, sdnb_payload(['client_type' => 'Veteran', 'default_rate' => '9.50']));
 $def = MealsDB_Client_Rates::get_default_rate(8);
 chk(is_array($def) && $def['rate'] === '9.50' && $db->client(8)['default_rate_id'] === $def['rate_id'], 'edit unrated Veteran: default row created and linked');
+
+// K24.1: a client whose stored default is 0.00 (out of range, pre-K22) can be
+// saved: the form prefills 0.00, the operator changes other fields only.
+$db = fresh();
+$db->seed_client(9, 'SDNB');
+$rid = $db->seed_rate(9, '0.00');
+$db->clients[0]['default_rate_id'] = $rid;
+$rates_before = $db->rates;
+chk($F::update(9, sdnb_payload(['default_rate' => '0.00', 'first_name' => 'Changed'])) === true, 'K24.1 edit, stored 0.00 posted back unchanged: save succeeds');
+chk($db->client(9)['first_name'] === 'Changed', 'K24.1 edit, stored 0.00: the client change is written');
+chk($db->rates === $rates_before, 'K24.1 edit, stored 0.00: no rate written');
+chk(array_filter($db->audit, static fn ($a) => $a['field'] === 'default_rate' || strpos((string) $a['action'], 'rate_') === 0) === [],
+    'K24.1 edit, stored 0.00: no rate audit row');
+chk($F::last_rate_messages() === ['errors' => [], 'notices' => []], 'K24.1 edit, stored 0.00: no rate error or notice');
+
+// K24.1 ITEM 2: a failed default_rate_id link is `failed` (billing reads the
+// pointer first, so a stale one can bill the wrong rate), not `degraded`.
+$db = fresh();
+$db->seed_client(10, 'SDNB');
+$stale = $db->seed_rate(10, '9.00', 0, 'Old');
+$rid   = $db->seed_rate(10, '11.40');
+$db->clients[0]['default_rate_id'] = $stale;
+$db->fail_client_update = true;
+$R::set_default_rate(10, 1225);
+$link = array_values(array_filter($db->events, static fn ($ev) => ($ev['event'] ?? '') === 'rate.default_link_failed'));
+chk(count($link) === 1 && $link[0]['outcome'] === 'failed', 'K24.1: failed default_rate_id link recorded as failed');
+chk(abs((new MealsDB_WC_Order_Query($db))->resolve_rate_for_order($stale, 10, 'SDNB', 'M') - 9.00) < 0.0001,
+    'K24.1: why — billing still resolves the stale pointer\'s row');
 
 // ===========================================================================
 // 5. Program fallback shown beside a blank field = what billing uses
