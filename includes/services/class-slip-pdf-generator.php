@@ -152,15 +152,18 @@ class MealsDB_Slip_PDF_Generator {
         // the slip for the day it is DELIVERED.
         $orders = $this->client_query->get_orders_for_delivery_range($clients, $start_date, $end_date);
 
-        // Directive 4 (weekend slips): optionally narrow to orders CREATED within
-        // a window, on top of the delivery-occurrence selection above. This is
-        // how the weekend subset (created after the original batch, up to Sunday)
-        // and the combined "All" set (created up to Sunday) are carved out of the
-        // same live query without a second code path. Bounds are UTC datetime
-        // strings compared lexically against date_created_gmt; either bound may
-        // be empty (open-ended). created_start is EXCLUSIVE (the original batch's
-        // own created_at belongs to the original run, not the weekend one);
-        // created_end is INCLUSIVE (… up to 23:59:59 Sunday).
+        // Optionally narrow to orders ENTERED within a window, on top of the
+        // delivery-occurrence selection above. Bounds are UTC datetime strings
+        // compared lexically; either may be empty (open-ended). created_start
+        // is EXCLUSIVE, created_end is INCLUSIVE.
+        //
+        // K25: a weekend run passes ONLY created_end — the weekend cutoff
+        // (MealsDB_Slip_Batch::weekend_cutoff(): Sunday 23:59:59 site time, in
+        // UTC) — and separates itself from what was already printed by order
+        // ID (build_batch_data's $exclude_order_ids), never by a lower creation
+        // bound: a lower bound is what dropped orders that were created before
+        // the original run but only qualified after it. created_start is now
+        // used solely to re-render LEGACY (pre-K25) weekend batches.
         if ($created_start !== '' || $created_end !== '') {
             // FOLLOW-UP DIRECTIVE B (ITEM 2): window on the REAL creation time.
             // Quick Order sets date_created_gmt to the operator's Order Date (at
@@ -264,6 +267,9 @@ class MealsDB_Slip_PDF_Generator {
         $display_number   = $this->resolve_order_display_number($order_id);
 
         $slip = [
+            // K25: carried so the Midland batch path can freeze membership by
+            // WC order ID (order_ids in the batch payload). No renderer reads it.
+            'order_id'         => $order_id,
             'initials'         => (string) ($client['delivery_initials'] ?? ''),
             'zone'             => (string) ($client['delivery_area_name'] ?? ''),
             'order_number'     => '#' . $display_number,
@@ -951,25 +957,66 @@ CSS;
     // ================================================================= //
 
     /**
-     * Assemble the persistable batch data for a zone export: the ordered,
-     * positional doc 4 driver-block payloads (element N ↔ doc 3 page N+1 at
-     * merge time) plus the per-order metadata doc 1 needs (initials +
-     * take-from-hold flag), captured as a SNAPSHOT so doc 1 / doc 4 render
-     * identically from the persisted batch regardless of later data changes.
+     * Assemble the persistable batch data for a zone export from the LIVE
+     * selection: the ordered, positional doc 4 driver-block payloads plus the
+     * per-order metadata doc 1 needs (initials + take-from-hold flag),
+     * captured as a SNAPSHOT so doc 1 / doc 4 render identically from the
+     * persisted batch regardless of later data changes.
      *
-     * @return array{order_count:int, doc4_orders:array<int,array>}
+     * K25: also returns `order_ids` — the WC order IDs in exactly the snapshot
+     * order — which is what freezes the batch's membership and sequence (see
+     * MealsDB_Slip_Batch::create()). $exclude_order_ids removes orders from the
+     * selection before any slip is built; the weekend run passes everything
+     * already printed under the original batch, so a weekend batch is the live
+     * set MINUS what was printed (a set difference by order ID, not a
+     * creation-time window).
+     *
+     * @param int[] $exclude_order_ids
+     * @return array{order_count:int, doc4_orders:array<int,array>, order_ids:array<int,int>}
      */
-    public function build_batch_data(array $zone_names, string $start_date, string $end_date, string $created_start = '', string $created_end = ''): array {
+    public function build_batch_data(
+        array $zone_names,
+        string $start_date,
+        string $end_date,
+        string $created_start = '',
+        string $created_end = '',
+        array $exclude_order_ids = []
+    ): array {
         $clients = $this->client_query->get_clients_for_zones_driver($zone_names);
         $orders  = $this->fetch_orders_for_clients($clients, $start_date, $end_date, $created_start, $created_end);
-        $slips   = $this->build_slips($orders, $clients, true);
 
+        if (!empty($exclude_order_ids)) {
+            $excluded = array_flip(array_map('intval', $exclude_order_ids));
+            $orders   = array_values(array_filter($orders, static function ($order) use ($excluded) {
+                return !isset($excluded[(int) ($order['order_id'] ?? 0)]);
+            }));
+        }
+
+        return $this->batch_data_from_slips($this->build_slips($orders, $clients, true));
+    }
+
+    /**
+     * Slips (built with the driver block) → the batch-data shape. Shared by
+     * the live build above and the by-ID build below so the snapshot entry
+     * shape cannot drift between them.
+     *
+     * @param array<int,array> $slips
+     * @return array{order_count:int, doc4_orders:array<int,array>, order_ids:array<int,int>}
+     */
+    private function batch_data_from_slips(array $slips): array {
         $doc4_orders = [];
+        $order_ids   = [];
         foreach ($slips as $slip) {
-            $driver = is_array($slip['driver'] ?? null) ? $slip['driver'] : [];
-            $note   = (string) ($slip['additional_notes'] ?? '');
+            $driver   = is_array($slip['driver'] ?? null) ? $slip['driver'] : [];
+            $note     = (string) ($slip['additional_notes'] ?? '');
+            $order_id = (int) ($slip['order_id'] ?? 0);
 
+            $order_ids[]   = $order_id;
             $doc4_orders[] = [
+                // K25: the WC order this block belongs to. order_ids (below) is
+                // the same sequence; the per-entry copy lets a download pair a
+                // stored block with its order without trusting position alone.
+                'order_id'        => $order_id,
                 'order_number'    => (string) ($slip['order_number'] ?? ''),
                 'initials'        => (string) ($slip['initials'] ?? ''),
                 // Snapshot the "take from hold" decision at generation time so
@@ -993,7 +1040,126 @@ CSS;
         return [
             'order_count' => count($doc4_orders),
             'doc4_orders' => $doc4_orders,
+            'order_ids'   => $order_ids,
         ];
+    }
+
+    // ----------------------------------------------------------------- //
+    //  K25 — BY-ID path (frozen batch membership)
+    //
+    //  A batch stores the ordered WC order IDs it printed. Everything below
+    //  renders FROM THAT LIST instead of re-running the live selection, so a
+    //  re-download at any later time is the same orders in the same sequence
+    //  and Jim's doc 4 padding is computed from the very orders the doc 2 it
+    //  overlays was printed from. Membership and sequence are frozen; item
+    //  lines, notes and the header date still come from CURRENT order data.
+    //  These reuse build_slips() and the doc 1 / doc 2 / doc 4 renderers —
+    //  there is no second renderer.
+    // ----------------------------------------------------------------- //
+
+    /**
+     * Load exactly these orders and their clients — NO delivery-occurrence,
+     * zone, status or creation-time filtering — and build their slips in LIST
+     * order. A cancelled, re-dated or zone-moved order still comes back; only
+     * an order (or its client row) that no longer exists at all is absent,
+     * and that is recorded as a degraded event so a short reprint is never
+     * silent.
+     *
+     * $delivery_date is the batch's date. It is carried as the order's
+     * delivery_occurrence so resolve_delivery_date() has the batch date to
+     * fall back on (an explicit _delivery_date meta still wins, unchanged).
+     *
+     * @param int[] $order_ids
+     * @return array<int,array> slips, each carrying 'order_id'
+     */
+    private function build_slips_for_order_ids(array $order_ids, string $delivery_date, bool $include_driver): array {
+        $order_ids = array_values(array_unique(array_filter(array_map('intval', $order_ids))));
+        if (empty($order_ids)) {
+            return [];
+        }
+
+        $orders = $this->client_query->get_orders_by_ids($order_ids);
+
+        $uids = [];
+        foreach ($orders as $i => $order) {
+            $uid = (int) ($order['wp_user_id'] ?? 0);
+            if ($uid > 0) {
+                $uids[$uid] = $uid;
+            }
+            if (preg_match('/^\d{4}-\d{2}-\d{2}$/', $delivery_date)) {
+                $orders[$i]['delivery_occurrence'] = $delivery_date;
+            }
+        }
+        $clients = $this->client_query->get_clients_for_user_ids_driver(array_values($uids));
+
+        $slips = $this->build_slips($orders, $clients, $include_driver);
+
+        if (count($slips) !== count($order_ids)) {
+            $built   = array_map(static function ($s) { return (int) ($s['order_id'] ?? 0); }, $slips);
+            $missing = array_values(array_diff($order_ids, $built));
+            if (class_exists('MealsDB_Event_Log')) {
+                MealsDB_Event_Log::record([
+                    'severity'  => 'warning',
+                    'category'  => 'slip_batch',
+                    'subsystem' => 'slip_pdf_generator',
+                    'event'     => 'by_id.orders_missing',
+                    'outcome'   => MealsDB_Event_Log::OUTCOME_DEGRADED,
+                    'message'   => 'Slip batch reprint is short: ' . count($missing) . ' frozen order(s) or their client rows no longer exist.',
+                    'context'   => ['missing_order_ids' => $missing],
+                ]);
+            }
+        }
+
+        return $slips;
+    }
+
+    /**
+     * Midland Slips (cover + packer slips) for an explicit ordered list of
+     * order IDs. Same renderer as generate_packing_slips_combined(); only the
+     * source of the slips differs.
+     *
+     * @param array $batch     decoded batch: ['orders'=>snapshot, 'created_at'=>UTC, ...]
+     * @param int[] $order_ids
+     */
+    public function generate_packing_slips_for_order_ids(string $zone_name, string $delivery_date, array $batch, array $order_ids): string {
+        $slips = $this->build_slips_for_order_ids($order_ids, $delivery_date, false);
+        $html  = $this->render_packing_slips_combined_html($zone_name, $delivery_date, $batch, $slips);
+        return $this->render_with_dompdf($html);
+    }
+
+    /**
+     * Doc-2 page count per order for an explicit list of order IDs, keyed by
+     * ORDER ID (not position): the caller pairs each stored doc 4 block with
+     * its own order's count, and can see which frozen orders no longer render
+     * (absent key) so the block is dropped with its missing packer slip
+     * instead of shifting every block after it onto the wrong sheet.
+     *
+     * @param int[] $order_ids
+     * @return array<int,int> order_id => doc-2 pages
+     */
+    public function doc2_page_counts_for_order_ids(array $order_ids, string $delivery_date): array {
+        $slips  = $this->build_slips_for_order_ids($order_ids, $delivery_date, false);
+        $counts = self::doc2_counts_for_slips($slips);
+        $map    = [];
+        foreach ($slips as $i => $slip) {
+            $map[(int) ($slip['order_id'] ?? 0)] = (int) ($counts[$i] ?? 1);
+        }
+        return $map;
+    }
+
+    /**
+     * LIVE driver blocks for an explicit ordered list of order IDs, plus the
+     * positional doc-2 page counts for the same slips (the "All Jim" render).
+     * One load feeds both, so blocks and padding cannot disagree.
+     *
+     * @param int[] $order_ids
+     * @return array{order_count:int, doc4_orders:array<int,array>, order_ids:array<int,int>, page_counts:array<int,int>}
+     */
+    public function build_batch_data_for_order_ids(array $order_ids, string $delivery_date): array {
+        $slips = $this->build_slips_for_order_ids($order_ids, $delivery_date, true);
+        $data  = $this->batch_data_from_slips($slips);
+        $data['page_counts'] = self::doc2_counts_for_slips($slips);
+        return $data;
     }
 
     // ----------------------------------------------------------------- //

@@ -70,6 +70,12 @@ class MealsDB_Slip_Batch_Page {
                     'genericErr'  => __('Something went wrong. Please try again.', 'meals-db'),
                     'pickZone'    => __('Choose a zone and delivery date first.', 'meals-db'),
                     'confirmCancel' => __('Cancel this batch? This permanently deletes the saved driver sheets. This cannot be undone.', 'meals-db'),
+                    // K25: appended to confirmCancel when the original has weekend
+                    // batches (they are deleted with it). %d = how many.
+                    /* translators: %d: number of weekend batches that will also be deleted */
+                    'confirmCancelAlso' => __('This also deletes %d weekend batch(es).', 'meals-db'),
+                    'confirmCancelWeekend' => __('Cancel this weekend batch? This permanently deletes its saved driver sheets, and its orders will be picked up again by the next weekend run. This cannot be undone.', 'meals-db'),
+                    'noWeekend'   => __('No new weekend orders since the last run', 'meals-db'),
                 ],
             ]) . ';',
             'before'
@@ -180,8 +186,8 @@ class MealsDB_Slip_Batch_Page {
                 . esc_html__('No batches yet.', 'meals-db') . '</em></td></tr>';
         }
         foreach ($rows as $row) {
-            // Directive 4: weekend batches are shown WITHIN their original batch's
-            // action cell (as the "Weekend" button pair), not as standalone rows.
+            // Weekend batches are shown WITHIN their original batch's action
+            // cell (one "Weekend N" line each, K25), never as standalone rows.
             if ((string) ($row['batch_type'] ?? 'full') === 'weekend') {
                 continue;
             }
@@ -214,10 +220,24 @@ class MealsDB_Slip_Batch_Page {
     }
 
     /**
-     * Render one batch row. The two download links — Packing Slips (combined
-     * cover + packer slips) and Doc 4 (driver sheets) — are server-built GET
-     * URLs carrying the workflow nonce (MealsDB_Ajax_Slip_Batch::download_url).
-     * Cancel is a data-attr button the JS drives.
+     * Render one ORIGINAL batch row. Download links are server-built GET URLs
+     * carrying the workflow nonce (MealsDB_Ajax_Slip_Batch::download_url);
+     * the Cancel / Generate buttons are data-attr buttons the JS drives.
+     *
+     * K25 action cell, top to bottom:
+     *   - the original's Midland / Jim pair (always that batch's own frozen
+     *     orders, however many weekend runs follow);
+     *   - one line per weekend batch, oldest first — "Weekend 1", "Weekend 2",
+     *     … — with its generated time (site time), order count, its own
+     *     download pair and its own Cancel;
+     *   - the "All" pair, once at least one weekend batch exists;
+     *   - Generate Weekend Orders, ALWAYS (a weekend run is repeatable);
+     *   - Cancel for the original (which also deletes its weekend batches).
+     *
+     * This view reads batch META only — it never decrypts a payload — so it
+     * cannot tell a legacy (pre-K25) original from a frozen one. The Generate
+     * button is therefore shown on every original; the server refuses a legacy
+     * one with an explanatory message, shown in the row.
      */
     private static function render_row(array $row): void {
         $id      = (int) ($row['batch_id'] ?? 0);
@@ -227,13 +247,15 @@ class MealsDB_Slip_Batch_Page {
         $created = (string) ($row['created_at'] ?? '');
         $status  = (string) ($row['status'] ?? '');
 
-        $dl = static function (string $which) use ($id): string {
-            return class_exists('MealsDB_Ajax_Slip_Batch')
-                ? MealsDB_Ajax_Slip_Batch::download_url($id, $which)
+        $url = static function (int $batch_id, string $which): string {
+            return ($batch_id > 0 && class_exists('MealsDB_Ajax_Slip_Batch'))
+                ? MealsDB_Ajax_Slip_Batch::download_url($batch_id, $which)
                 : '#';
         };
 
-        echo '<tr data-batch-id="' . esc_attr((string) $id) . '">';
+        $weekends = class_exists('MealsDB_Slip_Batch') ? MealsDB_Slip_Batch::find_weekend_children($id) : [];
+
+        echo '<tr data-batch-id="' . esc_attr((string) $id) . '" data-weekend-count="' . esc_attr((string) count($weekends)) . '">';
         echo '<td>' . esc_html($zone) . '</td>';
         echo '<td>' . esc_html($date) . '</td>';
         echo '<td>' . esc_html((string) $count) . '</td>';
@@ -242,50 +264,80 @@ class MealsDB_Slip_Batch_Page {
 
         echo '<td class="mealsdb-slip-actions">';
 
-        // Directive 4: a weekend follow-up batch, if one has been generated for
-        // this original batch. Its presence turns the single button pair into
-        // three pairs (original · weekend · all).
-        $weekend = class_exists('MealsDB_Slip_Batch') ? MealsDB_Slip_Batch::find_weekend_child($id) : null;
-        $weekend_id = $weekend ? (int) ($weekend['batch_id'] ?? 0) : 0;
-        $wk = static function (string $which) use ($weekend_id): string {
-            return ($weekend_id > 0 && class_exists('MealsDB_Ajax_Slip_Batch'))
-                ? MealsDB_Ajax_Slip_Batch::download_url($weekend_id, $which)
-                : '#';
-        };
-
-        // Row 1 — the original Friday set. Directive 6 (ITEM 5): buttons are
-        // labelled by RECIPIENT (Midland = packer, Jim = driver). Buttons only —
-        // the PDFs and their filenames are unchanged.
+        // Row 1 — the original set. Directive 6 (ITEM 5): buttons are labelled
+        // by RECIPIENT (Midland = packer, Jim = driver).
         echo '<div class="mealsdb-slip-row mealsdb-slip-row--original" style="margin-bottom:4px;">';
-        echo '<a class="button" href="' . esc_url($dl('packing_slips')) . '">' . esc_html__('Midland Slips', 'meals-db') . '</a> ';
-        echo '<a class="button" href="' . esc_url($dl('doc4')) . '">' . esc_html__('Jim Slips', 'meals-db') . '</a>';
+        echo '<a class="button" href="' . esc_url($url($id, 'packing_slips')) . '">' . esc_html__('Midland Slips', 'meals-db') . '</a> ';
+        echo '<a class="button" href="' . esc_url($url($id, 'doc4')) . '">' . esc_html__('Jim Slips', 'meals-db') . '</a>';
         echo '</div>';
 
-        if ($weekend_id > 0) {
-            // Row 2 — weekend orders only.
-            echo '<div class="mealsdb-slip-row mealsdb-slip-row--weekend" style="margin-bottom:4px;">';
-            echo '<a class="button" href="' . esc_url($wk('packing_slips')) . '">' . esc_html__('Weekend Midland Slips', 'meals-db') . '</a> ';
-            echo '<a class="button" href="' . esc_url($wk('doc4')) . '">' . esc_html__('Weekend Jim Slips', 'meals-db') . '</a>';
-            echo '</div>';
-            // Row 3 — both, fresh render.
-            echo '<div class="mealsdb-slip-row mealsdb-slip-row--all" style="margin-bottom:4px;">';
-            echo '<a class="button" href="' . esc_url($dl('all_packing_slips')) . '">' . esc_html__('All Midland Slips', 'meals-db') . '</a> ';
-            echo '<a class="button" href="' . esc_url($dl('all_doc4')) . '">' . esc_html__('All Jim Slips', 'meals-db') . '</a>';
-            echo '</div>';
-        } else {
-            // No weekend batch yet — offer to generate it. Stays enabled even
-            // when there are no weekend orders (JS shows an in-place message).
-            echo '<div class="mealsdb-slip-row mealsdb-slip-row--weekend-gen" style="margin-bottom:4px;">';
-            echo '<button type="button" class="button mealsdb-slip-weekend-btn">'
-                . esc_html__('Generate Weekend Orders', 'meals-db') . '</button>';
+        // One line per weekend batch, oldest first.
+        $n = 0;
+        foreach ($weekends as $weekend) {
+            $weekend_id = (int) ($weekend['batch_id'] ?? 0);
+            if ($weekend_id <= 0) {
+                continue;
+            }
+            $n++;
+            $weekend_count = (int) ($weekend['order_count'] ?? 0);
+
+            echo '<div class="mealsdb-slip-row mealsdb-slip-row--weekend" data-batch-id="' . esc_attr((string) $weekend_id) . '" style="margin-bottom:4px;">';
+            /* translators: %d: weekend batch sequence number */
+            echo '<strong>' . esc_html(sprintf(__('Weekend %d', 'meals-db'), $n)) . '</strong> ';
+            echo '<span class="description">'
+                . esc_html(self::format_site_time((string) ($weekend['created_at'] ?? '')))
+                . ' · '
+                /* translators: %d: number of orders in the weekend batch */
+                . esc_html(sprintf(_n('%d order', '%d orders', $weekend_count, 'meals-db'), $weekend_count))
+                . '</span> ';
+            echo '<a class="button" href="' . esc_url($url($weekend_id, 'packing_slips')) . '">' . esc_html__('Weekend Midland Slips', 'meals-db') . '</a> ';
+            echo '<a class="button" href="' . esc_url($url($weekend_id, 'doc4')) . '">' . esc_html__('Weekend Jim Slips', 'meals-db') . '</a> ';
+            echo '<button type="button" class="button mealsdb-slip-cancel-btn mealsdb-slip-cancel-btn--weekend">'
+                . esc_html__('Cancel', 'meals-db') . '</button>';
             echo '</div>';
         }
 
-        // Cancel (confirm popup in JS).
+        if ($n > 0) {
+            // The original + every weekend batch, one fresh render.
+            echo '<div class="mealsdb-slip-row mealsdb-slip-row--all" style="margin-bottom:4px;">';
+            echo '<a class="button" href="' . esc_url($url($id, 'all_packing_slips')) . '">' . esc_html__('All Midland Slips', 'meals-db') . '</a> ';
+            echo '<a class="button" href="' . esc_url($url($id, 'all_doc4')) . '">' . esc_html__('All Jim Slips', 'meals-db') . '</a>';
+            echo '</div>';
+        }
+
+        // Always offered — each click picks up whatever is new since the last
+        // run. Stays enabled when nothing is new (JS shows an in-place message).
+        echo '<div class="mealsdb-slip-row mealsdb-slip-row--weekend-gen" style="margin-bottom:4px;">';
+        echo '<button type="button" class="button mealsdb-slip-weekend-btn">'
+            . esc_html__('Generate Weekend Orders', 'meals-db') . '</button>';
+        echo '</div>';
+
+        // Cancel the original (confirm popup in JS; also deletes its weekend
+        // batches).
         echo '<button type="button" class="button mealsdb-slip-cancel-btn">' . esc_html__('Cancel', 'meals-db') . '</button>';
 
         echo ' <span class="mealsdb-slip-row-msg" style="margin-left:6px;"></span>';
         echo '</td>';
         echo '</tr>';
+    }
+
+    /**
+     * A stored UTC 'Y-m-d H:i:s' as site time for display (Pattern 11: store
+     * UTC, convert at the display layer). Falls back to the raw value if it
+     * cannot be parsed.
+     */
+    private static function format_site_time(string $utc): string {
+        if ($utc === '') {
+            return '';
+        }
+        try {
+            $tz = class_exists('MealsDB_Slip_Batch')
+                ? MealsDB_Slip_Batch::site_timezone()
+                : new \DateTimeZone('UTC');
+            $dt = new \DateTimeImmutable($utc, new \DateTimeZone('UTC'));
+            return $dt->setTimezone($tz)->format('M j, Y g:i a');
+        } catch (\Throwable $e) {
+            return $utc;
+        }
     }
 }

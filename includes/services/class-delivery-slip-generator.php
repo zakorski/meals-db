@@ -306,6 +306,98 @@ class MealsDB_Delivery_Slip_Generator {
     }
 
     /**
+     * Clients with full driver PII for an explicit set of WP user ids
+     * (directive K25, frozen slip batches). Same columns and decryption as
+     * get_clients_for_zones_driver(), but selected by wp_user_id with NO zone
+     * and NO active filter: a batch reprint must still find the client of an
+     * order that was printed, even if that client has since moved zone or
+     * been deactivated.
+     *
+     * meals_clients.wp_user_id is not unique (audit MAJ-1). The live zone
+     * queries key by wp_user_id and let the last row win; this does the same,
+     * ordered so an ACTIVE row beats an inactive one and, among equals, the
+     * highest client_id wins.
+     *
+     * @param int[] $wp_user_ids
+     * @return array<int, array<string, mixed>> Keyed by wp_user_id.
+     */
+    public function get_clients_for_user_ids_driver(array $wp_user_ids): array {
+        global $wpdb;
+
+        $wp_user_ids = array_values(array_unique(array_filter(array_map('intval', $wp_user_ids))));
+        if (empty($wp_user_ids)) {
+            return [];
+        }
+
+        $table        = MealsDB_DB::get_table_name(MealsDB_Tables::CLIENTS);
+        $placeholders = implode(',', array_fill(0, count($wp_user_ids), '%d'));
+
+        $sql = $wpdb->prepare(
+            "SELECT client_id, wp_user_id, delivery_initials, delivery_area_zone,
+                    delivery_area_name, delivery_city, delivery_street_name,
+                    first_name, last_name, client_phone_1, delivery_fee,
+                    client_contribution, payment_method, client_type,
+                    delivery_postal_code, client_phone_2, alternate_contact_name,
+                    alternate_contact_phone_1, alternate_contact_phone_2,
+                    delivery_day, delivery_frequency
+             FROM `{$table}`
+             WHERE wp_user_id IN ({$placeholders})
+             ORDER BY active ASC, client_id ASC",
+            ...$wp_user_ids
+        );
+
+        $rows = $wpdb->get_results($sql, ARRAY_A);
+        if (!is_array($rows)) {
+            return [];
+        }
+
+        $clients = [];
+        foreach ($rows as $row) {
+            $uid = (int) $row['wp_user_id'];
+
+            if (!empty($row['first_name'])) {
+                $row['first_name'] = MealsDB_Encryption::safe_decrypt($row['first_name']);
+            }
+            if (!empty($row['last_name'])) {
+                $row['last_name'] = MealsDB_Encryption::safe_decrypt($row['last_name']);
+            }
+
+            $clients[$uid] = $row;
+        }
+
+        return $clients;
+    }
+
+    /**
+     * Orders (with items) for an explicit ordered list of WC order IDs — the
+     * frozen-batch reprint loader (directive K25). No occurrence, zone, status
+     * or creation-time filtering; see
+     * MealsDB_WC_Order_Query::get_orders_with_items_by_ids().
+     *
+     * @param int[] $order_ids
+     * @return array<int, array<string, mixed>> In input order.
+     */
+    public function get_orders_by_ids(array $order_ids): array {
+        return $this->order_query->get_orders_with_items_by_ids($order_ids);
+    }
+
+    /**
+     * One HPOS order meta value for many orders (order_id => value).
+     *
+     * K25: MealsDB_Slip_PDF_Generator's creation-time window has called
+     * $client_query->get_order_meta_map() since FOLLOW-UP DIRECTIVE B, but the
+     * method only ever existed on MealsDB_WC_Order_Query — so every windowed
+     * (weekend / "All") slip path died with "Call to undefined method" and
+     * surfaced as a generic error. This passthrough is the missing link.
+     *
+     * @param int[] $order_ids
+     * @return array<int,string>
+     */
+    public function get_order_meta_map(array $order_ids, string $meta_key): array {
+        return $this->order_query->get_order_meta_map($order_ids, $meta_key);
+    }
+
+    /**
      * Fetch WC HPOS orders (with items) for a single delivery date, on the
      * DELIVERY basis (MAJ-6).
      *

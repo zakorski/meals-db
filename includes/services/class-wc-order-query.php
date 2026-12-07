@@ -298,6 +298,84 @@ class MealsDB_WC_Order_Query {
     }
 
     /**
+     * Fetch specific orders (with items) by WC order ID, in the ORDER GIVEN
+     * (directive K25, frozen slip batches).
+     *
+     * This is a REPRINT loader, not a selection: there is deliberately NO
+     * status filter and NO customer/date filter. A slip batch's membership is
+     * frozen at generation, so re-downloading it must return exactly the
+     * orders that were printed even if one was since cancelled, re-dated or
+     * its client moved zone. Do NOT reuse this for anything that decides
+     * WHICH orders belong on a slip — the live selection
+     * (get_orders_with_items_for_users*) owns the status rules.
+     *
+     * Rows have the same shape as get_orders_for_users(). An ID that no
+     * longer exists (hard-deleted order) is simply absent from the result;
+     * the caller decides what that means.
+     *
+     * @param int[] $order_ids WC order IDs, in the sequence wanted back.
+     * @return array<int, array<string, mixed>> Orders with 'items' key, in input order.
+     */
+    public function get_orders_with_items_by_ids(array $order_ids): array {
+        $order_ids = array_values(array_unique(array_filter(array_map('intval', $order_ids))));
+        if (empty($order_ids)) {
+            return [];
+        }
+
+        $orders_table = $this->orders_table();
+        $meta_table   = $this->orders_meta_table();
+        $placeholders = implode(',', array_fill(0, count($order_ids), '%d'));
+
+        // Same correlated-subquery discipline as get_orders_for_users(): a
+        // JOIN on the non-unique (order_id, meta_key) could multiply rows.
+        $sql = "
+            SELECT
+                o.id              AS order_id,
+                o.customer_id     AS wp_user_id,
+                o.status,
+                o.date_created_gmt,
+                o.total_amount,
+                o.tax_amount,
+                (
+                    SELECT m.meta_value
+                    FROM {$meta_table} m
+                    WHERE m.order_id = o.id AND m.meta_key = 'mealsdb_rate_id'
+                    ORDER BY m.id ASC
+                    LIMIT 1
+                ) AS mealsdb_rate_id
+            FROM {$orders_table} o
+            WHERE o.id IN ({$placeholders})
+                AND o.type = 'shop_order'
+        ";
+
+        $rows = $this->wpdb->get_results($this->wpdb->prepare($sql, $order_ids), ARRAY_A);
+        if (!is_array($rows) || empty($rows)) {
+            return [];
+        }
+
+        $items_by_order = [];
+        foreach ($this->get_order_items($order_ids) as $item) {
+            $items_by_order[(int) $item['order_id']][] = $item;
+        }
+
+        $by_id = [];
+        foreach ($rows as $row) {
+            $oid = (int) $row['order_id'];
+            $row['items'] = $items_by_order[$oid] ?? [];
+            $by_id[$oid]  = $row;
+        }
+
+        // Sequence is the caller's, never the database's.
+        $ordered = [];
+        foreach ($order_ids as $oid) {
+            if (isset($by_id[$oid])) {
+                $ordered[] = $by_id[$oid];
+            }
+        }
+        return $ordered;
+    }
+
+    /**
      * Fetch orders (with items) whose operator-set _delivery_date meta
      * falls within [$start_date, $end_date] inclusive — the override
      * candidates for slip selection (delivery-date-override directive,
