@@ -177,6 +177,48 @@ class MealsDB_Date_Calculator {
     }
 
     /**
+     * The client's next delivery day that is NOT $date: the first date
+     * strictly after $date whose weekday is $delivery_day, so always 1-7
+     * days out (same weekday -> +7).
+     *
+     * DIRECTIVE K24 ITEM 3: the default for ONLINE orders (store-api /
+     * classic checkout), which arrive with no _delivery_date. Deliberately
+     * NOT next_week_delivery_date(): that following-calendar-week rule stays
+     * the default for Quick Order, the prefill and the slip fallback. An
+     * online order placed on Monday for a Wednesday client delivers this
+     * Wednesday, not next week's.
+     *
+     * $date is the placement date in the SITE timezone (the caller converts);
+     * this function does no timezone work. Pure.
+     *
+     * @param string      $date         Y-m-d (a real calendar date).
+     * @param string|null $delivery_day Weekday name (any case) or null/blank.
+     * @return string|null Y-m-d, or null for an invalid date or an unknown /
+     *                     blank day (same normalisation as day_offset()).
+     */
+    public static function next_delivery_date_after(string $date, ?string $delivery_day): ?string {
+        if (!preg_match('/^(\d{4})-(\d{2})-(\d{2})$/', $date, $m) || !checkdate((int) $m[2], (int) $m[3], (int) $m[1])) {
+            // checkdate: '2026-02-30' must be refused, not rolled to March 2.
+            return null;
+        }
+        $target = self::day_offset($delivery_day); // Sun=0..Sat=6
+        if ($target === null) {
+            return null;
+        }
+        try {
+            $base = new DateTimeImmutable($date, new DateTimeZone('UTC'));
+        } catch (\Throwable $e) {
+            return null;
+        }
+        $dow  = (int) $base->format('w');             // Sun=0..Sat=6
+        $ahead = ($target - $dow + 7) % 7;
+        if ($ahead === 0) {
+            $ahead = 7;                               // never today
+        }
+        return $base->modify('+' . $ahead . ' days')->format('Y-m-d');
+    }
+
+    /**
      * Normalise a day name to its Sunday-offset, or null if unrecognised.
      */
     private static function day_offset(?string $delivery_day): ?int {

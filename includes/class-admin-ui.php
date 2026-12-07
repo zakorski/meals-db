@@ -668,7 +668,13 @@ class MealsDB_Admin_UI {
         wp_nonce_field('mealsdb_delivery_date_save', 'mealsdb_delivery_date_nonce');
         ?>
         <p class="form-field form-field-wide mealsdb-delivery-date-override">
-            <label for="mealsdb_delivery_date"><?php esc_html_e('Delivery date (Meals DB)', 'meals-db'); ?></label>
+            <label for="mealsdb_delivery_date"><?php esc_html_e('Delivery date (Meals DB)', 'meals-db'); ?><?php
+                // K24 ITEM 3: same badge as the Order Date column.
+                $online_badge = class_exists('MealsDB_Online_Order_Defaults') ? MealsDB_Online_Order_Defaults::badge_text($wc_order) : '';
+                if ($online_badge !== '') {
+                    echo ' <span class="mealsdb-online-badge">' . esc_html($online_badge) . '</span>';
+                }
+            ?></label>
             <input type="date"
                    name="mealsdb_delivery_date"
                    id="mealsdb_delivery_date"
@@ -752,9 +758,8 @@ class MealsDB_Admin_UI {
             // for a 'delete'). Marking is cheap + idempotent; the actual rebuild
             // is deferred to the event-sourced dirty sweep (nightly / invoice).
             if (class_exists('MealsDB_Allocation_Engine')) {
-                $engine = new MealsDB_Allocation_Engine();
-                $engine->mark_order_months_dirty($order_id); // existing rows' month(s)
-                $engine->allocate_order($order_id);          // newly-resolved month
+                // K24 ITEM 3: shared with the online-order default.
+                (new MealsDB_Allocation_Engine())->reallocate_after_delivery_date_change($order_id);
             }
         } catch (\Throwable $e) {
             MealsDB_Logger::error('[MealsDB Admin UI] delivery date save failed: ' . $e->getMessage());
@@ -834,6 +839,14 @@ class MealsDB_Admin_UI {
                 ? $this->format_entered_time_for_display((string) $order->get_meta('_mealsdb_wallclock_created', true), true)
                 : '';
             echo esc_html($time_str !== '' ? $date_str . ' ' . $time_str : $date_str);
+            // K24 ITEM 3: mark orders the client placed on the website, and
+            // flag the ones still waiting for a delivery date. Derived from
+            // created_via at render time (no meta), so historical online
+            // orders are badged too.
+            $badge = class_exists('MealsDB_Online_Order_Defaults') ? MealsDB_Online_Order_Defaults::badge_text($order) : '';
+            if ($badge !== '') {
+                echo ' <span class="mealsdb-online-badge">' . esc_html($badge) . '</span>';
+            }
             return;
         }
         if ($column !== 'mealsdb_delivery_date') {

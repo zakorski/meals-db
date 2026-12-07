@@ -573,6 +573,20 @@ class MealsDB_Allocation_Engine {
     }
 
     /**
+     * Re-place an order after its _delivery_date changed: mark the month(s)
+     * it is CURRENTLY allocated to dirty (so the old placement is rebuilt
+     * away), then allocate it again (its newly resolved month). The one
+     * implementation shared by the order-edit override save
+     * (MealsDB_Admin_UI::save_delivery_date_field) and the online-order
+     * default (MealsDB_Online_Order_Defaults) — K24 ITEM 3. Marking is cheap
+     * and idempotent; the rebuild itself runs in the dirty sweep.
+     */
+    public function reallocate_after_delivery_date_change(int $wc_order_id): void {
+        $this->mark_order_months_dirty($wc_order_id); // existing rows' month(s)
+        $this->allocate_order($wc_order_id);          // newly-resolved month
+    }
+
+    /**
      * Mark every (client_id, billing_month) that had rows for this order as
      * dirty, so the rebuilder recomputes them from scratch. Unlike
      * deallocate_order() this does NOT release the contribution flag — it is the

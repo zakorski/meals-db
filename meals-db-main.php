@@ -120,6 +120,8 @@ add_action('plugins_loaded', function () {
     MealsDB_Product_Display_Sync::init();
     MealsDB_Sync::register_hooks();
     MealsDB_Allocation_Hooks::init();
+    // K24 ITEM 3: default the delivery date of orders placed on the website.
+    MealsDB_Online_Order_Defaults::register_hooks();
     MealsDB_Private_Intake::init();
 
     // Task engine (Phase R1 + R2).

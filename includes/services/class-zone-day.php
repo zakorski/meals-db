@@ -47,6 +47,32 @@ class MealsDB_Zone_Day {
     }
 
     /**
+     * A client's delivery day, lowercase, or null when it cannot be resolved.
+     * Precedence: the stored delivery_day column (lowercased) first, then the
+     * zone schedule via day_for_zone(delivery_area_name) when it is blank.
+     * Do not flip to zone-first: a stale stored day still wins, so every
+     * caller agrees with the order-edit day-mismatch warning.
+     *
+     * K24 ITEM 3: extracted from MealsDB_Quick_Order_Ajax::
+     * resolve_delivery_prefill() so the Quick Order prefill and the online-
+     * order default (MealsDB_Online_Order_Defaults) cannot disagree on a
+     * client's day. Pure apart from the schedule option read.
+     *
+     * @param array<string, mixed> $client Row with delivery_day and/or delivery_area_name.
+     */
+    public static function delivery_day_for_client(array $client): ?string {
+        $day = strtolower(trim((string) ($client['delivery_day'] ?? '')));
+        if ($day !== '') {
+            return $day;
+        }
+        // Zone fallback: zones map to weekdays with zero exceptions.
+        $zone_day = self::day_for_zone(
+            isset($client['delivery_area_name']) ? (string) $client['delivery_area_name'] : null
+        );
+        return ($zone_day !== null && $zone_day !== '') ? $zone_day : null;
+    }
+
+    /**
      * The validated zone schedule: only well-formed entries (array config
      * with a non-empty day). Day keeps its stored case ('Wednesday') for
      * display; use day_for_zone() for the canonical stored form.

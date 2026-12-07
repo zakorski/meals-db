@@ -923,8 +923,12 @@ class MealsDB_Quick_Order_Ajax {
 
     /**
      * Lookup an active Meals DB client ID for a given WordPress user.
+     *
+     * Public since K24 ITEM 3: the online-order default resolves its client
+     * through this same lookup, so an online order and a Quick Order for the
+     * same customer pick the same client (incl. the MAJ-1 LIMIT 1 case).
      */
-    private static function get_active_client_id_for_user(int $user_id): int {
+    public static function get_active_client_id_for_user(int $user_id): int {
         if ($user_id <= 0) {
             return 0;
         }
@@ -1719,13 +1723,9 @@ class MealsDB_Quick_Order_Ajax {
      * @return array{delivery_day: ?string, next_delivery_date: ?string}
      */
     public static function resolve_delivery_prefill(array $client, string $order_date_ymd): array {
-        $delivery_day = strtolower(trim((string) ($client['delivery_day'] ?? '')));
-        if ($delivery_day === '') {
-            // Zone fallback: zones map to weekdays with zero exceptions.
-            $delivery_day = (string) (MealsDB_Zone_Day::day_for_zone(
-                isset($client['delivery_area_name']) ? (string) $client['delivery_area_name'] : null
-            ) ?? '');
-        }
+        // K24 ITEM 3: the stored-day-then-zone precedence now lives in ONE
+        // place, shared with the online-order default.
+        $delivery_day = (string) (MealsDB_Zone_Day::delivery_day_for_client($client) ?? '');
 
         // DIRECTIVE delivery-date-next-week-rule: the stored next_delivery_date
         // preference is dropped — the column is NULL for all zoned clients and

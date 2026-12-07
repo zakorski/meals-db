@@ -363,6 +363,15 @@ Stick to the existing pairs (Pattern 5). If you need a new column, use the same 
 
 ---
 
+## Delivery dates
+
+An order's `_delivery_date` meta decides which slip it is on and which billing month it is allocated to. Two default rules, each with its own scope:
+
+- **Following-week rule (unchanged):** `MealsDB_Date_Calculator::next_week_delivery_date()` (via `MealsDB_Delivery_Slip_Generator::delivery_occurrence_for_order()`) puts the delivery on the client's weekday in the calendar week AFTER the order date. Quick Order's prefill (`resolve_delivery_prefill()`) and the slip fallback for undated orders use it.
+- **Online-order rule (directive K24 ITEM 3):** an order the client placed on the website (`created_via` `store-api` or `checkout`) arrives with no `_delivery_date` and no `_mealsdb_wallclock_created`. `MealsDB_Online_Order_Defaults` (on `woocommerce_store_api_checkout_order_processed` and `woocommerce_checkout_order_processed`) defaults it to `MealsDB_Date_Calculator::next_delivery_date_after()`: the first date strictly after the placement date (site timezone) on the client's delivery weekday, 1–7 days out (same weekday → +7). It stamps `_mealsdb_wallclock_created` if absent (never `date_created`), never overwrites an existing `_delivery_date`, is idempotent, re-places the order through `MealsDB_Allocation_Engine::reallocate_after_delivery_date_change()` (the same call the order-edit override save makes), and audit-logs `order_delivery_date_default`. With no customer, no active client or no delivery day it leaves the date blank, adds a private order note, and records a `warning` / `degraded` event (order id + reason code, no PII). It never throws. There was no backfill.
+- **Delivery-day precedence** lives in ONE place, `MealsDB_Zone_Day::delivery_day_for_client()`: the stored `delivery_day` (lowercased), then the zone schedule. Quick Order and the online-order default both call it; don't re-implement it.
+- The **"Online" badge** (Order Date column and beside "Delivery date (Meals DB)" on the order-edit screen; "Online · no delivery date" while the date is blank) comes from `MealsDB_Online_Order_Defaults::is_online()` / `badge_text()`, derived from `created_via` at render time.
+
 ## Billing & pricing (read before touching invoices)
 
 Billing is the highest-risk area in the plugin. Key facts:
