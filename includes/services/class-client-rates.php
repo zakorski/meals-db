@@ -300,8 +300,20 @@ class MealsDB_Client_Rates {
     }
 
     /**
-     * The client's default rate row — the is_default = 1 row that billing
-     * (resolve_rate_for_order) reads.
+     * The client's default rate row: the is_default = 1 row (lowest rate_id
+     * if there is more than one). It is what the client editor shows and
+     * edits, and what set_default_rate() updates in place.
+     *
+     * This is NOT necessarily the row billing uses. Billing reads
+     * meals_clients.default_rate_id first: get_phase2_billing_data() passes it
+     * to MealsDB_WC_Order_Query::resolve_rate_for_order(), which bills the row
+     * that rate_id names (for this client) and falls back to the
+     * is_default = 1 row only when that lookup finds nothing. The two agree
+     * while the pointer names this row, which set_default_rate() and
+     * ensure_default_for_client() keep true. A failed link (logged as
+     * rate.default_link_failed, outcome failed) leaves billing on the stale
+     * pointer's row. (This docblock previously said billing reads the
+     * is_default = 1 row.)
      *
      * @return array{rate_id: int, rate: string, cents: int}|null|false
      *         null when the client has no default row; false when the read
