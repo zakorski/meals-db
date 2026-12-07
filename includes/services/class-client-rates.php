@@ -259,13 +259,20 @@ class MealsDB_Client_Rates {
             ['%d']
         );
         if ($linked === false) {
-            // The is_default = 1 row exists, and that is what billing reads
-            // (resolve_rate_for_order), so the client IS rated. Only the
-            // denormalised pointer is stale — say so rather than hide it.
+            // FAILED, not degraded (K24.1, same as link_default_rate()). The
+            // new is_default = 1 row exists, but billing does not read it
+            // first: get_phase2_billing_data() passes default_rate_id to
+            // resolve_rate_for_order(), which bills the row that pointer names
+            // (for this client) and falls back to is_default = 1 only when that
+            // lookup finds nothing. A NULL or dangling pointer does fall back
+            // to the new row; a stale pointer at another of this client's rows
+            // keeps billing that row until the next successful link — the
+            // wrong rate. (This comment previously said billing reads the
+            // is_default = 1 row and only the pointer was stale; it does not.)
             MealsDB_Logger::error(sprintf('[MealsDB Rates] default_rate_id link failed for client_id=%d rate_id=%d: %s', $client_id, $rate_id, (string) $wpdb->last_error));
             MealsDB_Event_Log::record([
                 'severity' => 'error', 'category' => 'billing', 'subsystem' => 'client_rates',
-                'event' => 'rate.default_link_failed', 'outcome' => MealsDB_Event_Log::OUTCOME_DEGRADED,
+                'event' => 'rate.default_link_failed', 'outcome' => MealsDB_Event_Log::OUTCOME_FAILED,
                 'message' => sprintf('Rate row %d created for client %d but default_rate_id was not updated.', $rate_id, $client_id),
                 'context' => ['client_id' => $client_id, 'rate_id' => $rate_id],
             ]);

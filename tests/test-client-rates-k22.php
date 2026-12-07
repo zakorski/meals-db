@@ -130,8 +130,10 @@ class K22Wpdb extends wpdb {
         }
         return parent::insert($table, $data, $f);
     }
+    public bool $fail_link = false;
     public function update($table, $data, $where, $f = null, $wf = null) {
         if (strpos($table, 'meals_clients') !== false && array_keys($data) === ['default_rate_id']) {
+            if ($this->fail_link) { $this->last_error = 'forced link failure'; return false; }
             foreach ($this->clients as &$c) {
                 if ((int) $c['client_id'] === (int) $where['client_id']) { $c['default_rate_id'] = $data['default_rate_id']; }
             }
@@ -441,6 +443,21 @@ chk(MealsDB_Client_Rates::get_unrated_billed_clients() === null, 'T10: unreadabl
 ob_start();
 include __DIR__ . '/../views/partials/dashboard-unrated-clients.php';
 chk(strpos(ob_get_clean(), 'could not be loaded') !== false, 'T10: panel says the list could not be loaded');
+
+// K24.1: a failed default_rate_id link after the INSERT is `failed`, not
+// `degraded`. Billing reads the pointer first, so a stale pointer at another
+// of the client's rows keeps billing that row.
+$db = world([1061 => ['wp' => 3061, 'cost' => '11.40']]);
+$stale = $db->seed_rate(1061, '9.00', 0);
+foreach ($db->clients as &$c) { if ((int) $c['client_id'] === 1061) { $c['default_rate_id'] = $stale; } }
+unset($c);
+$db->fail_link = true;
+$out = MealsDB_Client_Rates::ensure_default_for_client(1061);
+$link = events($db, 'rate.default_link_failed');
+chk($out['status'] === 'created' && count($link) === 1 && $link[0]['outcome'] === 'failed', 'K24.1: ensure_default link failure recorded as failed');
+chk(client_row($db, 1061)['default_rate_id'] === $stale
+    && abs((new MealsDB_WC_Order_Query($db))->resolve_rate_for_order($stale, 1061, 'SDNB', 'M') - 9.00) < 0.0001,
+    'K24.1: why — billing still resolves the stale pointer\'s row, not the new 11.40 default');
 
 echo "Ran " . ($passed + count($failures)) . " checks: {$passed} passed, " . count($failures) . " failed\n";
 foreach ($failures as $f) { echo "FAIL: {$f}\n"; }
