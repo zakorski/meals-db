@@ -119,7 +119,7 @@ class wpdb {
         }
         if (strpos($sql, 'GROUP BY wp_user_id ORDER BY MIN(first_seen_at)') !== false) {
             $limit = (int) $args[count($args) - 2]; $offset = (int) $args[count($args) - 1];
-            $rows = $this->conflict_filter($args[0], count($args) === 4 ? $args[1] : null);
+            $rows = $this->conflict_query($sql, array_slice($args, 0, -2));
             $first = [];
             foreach ($rows as $r) {
                 $u = (int) $r['wp_user_id'];
@@ -149,7 +149,7 @@ class wpdb {
         if (strpos($sql, 'SELECT status, COUNT(DISTINCT wp_user_id)') !== false) {
             if ($this->fail_live) { return null; }
             $acc = [];
-            foreach ($this->conflicts as $r) {
+            foreach ($this->conflict_query($sql, $args) as $r) {
                 if (in_array($r['status'], ['open', 'dismissed'], true)) { $acc[$r['status']][(int) $r['wp_user_id']] = true; }
             }
             $out = [];
@@ -158,7 +158,7 @@ class wpdb {
         }
         if (strpos($sql, 'SELECT field, COUNT(*) AS n') !== false) {
             $n = [];
-            foreach ($this->conflict_filter($args[0], null) as $r) { $n[$r['field']] = ($n[$r['field']] ?? 0) + 1; }
+            foreach ($this->conflict_query($sql, $args) as $r) { $n[$r['field']] = ($n[$r['field']] ?? 0) + 1; }
             $out = [];
             foreach ($n as $f => $c) { $out[] = ['field' => $f, 'n' => $c]; }
             return $out;
@@ -258,14 +258,29 @@ class wpdb {
         [$sql, $args] = self::split($q);
         if (strpos($sql, 'SELECT COUNT(DISTINCT wp_user_id) FROM') !== false && strpos($sql, 'meals_sync_conflicts') !== false) {
             $users = [];
-            foreach ($this->conflict_filter($args[0], $args[1] ?? null) as $r) { $users[(int) $r['wp_user_id']] = true; }
+            foreach ($this->conflict_query($sql, $args) as $r) { $users[(int) $r['wp_user_id']] = true; }
             return (string) count($users);
         }
         return null;
     }
-    private function conflict_filter(string $status, ?string $field): array {
+    /**
+     * Filter the conflict rows the way the SQL would. Reads the SQL to decide
+     * which positional args are what: `status = %s` (one arg, or the literal
+     * 'open'), `field IN (%s, ...)` (K24: the registered-fields restriction,
+     * one arg per placeholder), then `field = %s`.
+     */
+    private function conflict_query(string $sql, array $args): array {
+        $status = null; $in = null; $field = null;
+        if (strpos($sql, 'status = %s') !== false) { $status = array_shift($args); }
+        elseif (strpos($sql, "status = 'open'") !== false) { $status = 'open'; }
+        if (preg_match('/field IN \(([^)]*)\)/', $sql, $m)) {
+            $in = array_splice($args, 0, substr_count($m[1], '%s'));
+        }
+        if (strpos($sql, 'AND field = %s') !== false) { $field = array_shift($args); }
         return array_values(array_filter($this->conflicts, static fn ($r) =>
-            $r['status'] === $status && ($field === null || $r['field'] === $field)));
+            ($status === null || $r['status'] === $status)
+            && ($in === null || in_array($r['field'], $in, true))
+            && ($field === null || $r['field'] === $field)));
     }
     public function get_row($q, $o = null) { return null; }
 

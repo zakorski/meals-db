@@ -88,13 +88,13 @@ $db = world([
         'clients' => [10 => [
             'city' => '', 'street_name' => '14 Elm St', 'last_name' => 'Smith', 'client_phone_2' => '506-555-0200',
             'delivery_initials' => 'BAE', 'client_type' => 'Veteran', 'delivery_area_name' => '',
-            'service_commence_date' => '', 'delivery_frequency' => '',
+            'service_commence_date' => '', 'delivery_frequency' => '', 'ordering_frequency' => '4',
         ]],
         'core' => ['last_name' => 'Smyth'],
         'meta' => [
             'billing_city' => 'Moncton', 'billing_address_1' => '', 'shipping_phone' => '0',
             'nickname' => 'Betty Ann', 'customer_group' => '', 'shipping_address_2' => 'Zone 3', 'billing_address_2' => 'Zone 3',
-            'commence_date' => '202409-02-03', 'delivery_frequency' => '2 weeks',
+            'commence_date' => '202409-02-03', 'delivery_frequency' => '2', 'ordering_frequency' => '',
         ],
     ],
 ]);
@@ -110,7 +110,14 @@ chk($GLOBALS['meta']['100|customer_group'] === 'veterans', 'T9: blank customer_g
 chk($c['delivery_area_name'] === 'Zone 3', 'delivery_area_name filled from shipping_address_2');
 chk($c['delivery_day'] === 'thursday', 'T19: delivery_day filled (was blank) from the filled area');
 chk($c['service_commence_date'] === '' && isset($db->live()['100|service_commence_date']), 'T42: unparseable WP date never fills; held as a conflict');
-chk($c['delivery_frequency'] === '' && isset($db->live()['100|delivery_frequency']), 'T43: non-integer WP frequency never fills');
+// K24 ITEM 1: the frequencies are out of the sync. Each side would have been
+// a fill before (WP '2' -> blank MealsDB; MealsDB '4' -> blank WP); now
+// neither system's value is written and no conflict is recorded.
+chk($c['delivery_frequency'] === '' && !isset($db->live()['100|delivery_frequency']), 'K24: WP delivery_frequency never fills MealsDB, no conflict');
+chk($GLOBALS['meta']['100|ordering_frequency'] === '' && $c['ordering_frequency'] === '4' && !isset($db->live()['100|ordering_frequency']),
+    'K24: MealsDB ordering_frequency never fills WP, no conflict');
+chk(audit_for($db, 'sync_fill_client', 'delivery_frequency') === [] && audit_for($db, 'sync_fill_wp', 'ordering_frequency') === [],
+    'K24: no fill audited for either frequency');
 chk($c['delivery_initials'] === 'BAE', 'T16: delivery_initials unchanged');
 
 $fill = audit_for($db, 'sync_fill_client', 'city');

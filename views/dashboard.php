@@ -104,9 +104,10 @@ $field_labels = [
     <?php
     // K21 ITEM 9: the nightly conflict scan's queue. Accounts, not rows — one
     // card per account on the conflicts view. Silent if the table is not
-    // there yet (schema upgrade pending).
-    $mealsdb_conflict_table    = MealsDB_DB::get_table_name(MealsDB_Tables::SYNC_CONFLICTS);
-    $mealsdb_conflict_accounts = $wpdb->get_var("SELECT COUNT(DISTINCT wp_user_id) FROM `{$mealsdb_conflict_table}` WHERE status = 'open'");
+    // there yet (schema upgrade pending). K24 ITEM 1: counts registered
+    // fields only, so a row for a field taken out of the sync (awaiting the
+    // nightly's field_removed sweep) does not count an account.
+    $mealsdb_conflict_accounts = MealsDB_Sync_Conflict_View::open_account_count();
     if ($mealsdb_conflict_accounts !== null) : ?>
         <p>
             <a class="button" href="<?php echo esc_url(admin_url('admin.php?page=mealsdb-clients&tab=sync&view=conflicts')); ?>">

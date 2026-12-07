@@ -105,7 +105,7 @@ chk($c100['conflict']['stale'] === false, 'card: current conflict is actionable'
 
 $all_columns = array_merge(array_column($card100['conflicts'], 'column'), array_column($card100['others'], 'column'));
 chk(!in_array('delivery_initials', $all_columns, true), 'ITEM 5: delivery_initials never appears');
-chk(count($all_columns) === 26, 'card covers all 26 two-way fields');
+chk(count($all_columns) === 24, 'card covers all 24 two-way fields (K24: frequencies removed)');
 chk(array_column($card100['derived'], 'column') === ['delivery_area_zone', 'delivery_day'], 'derived fields listed read-only');
 chk($card100['derived'][0]['meals'] === [10 => 'M'], 'derived values shown per client');
 

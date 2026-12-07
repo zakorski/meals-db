@@ -311,16 +311,37 @@ final class MealsDB_Sync_Reconciler {
                 }
             }
 
-            // Sweep: a live row for an account this run did not evaluate
-            // (unlinked, deactivated, deleted, now staff) describes records
-            // that are no longer a tracked pair.
+            // Sweep. What is left in $live is every live row detect_account()
+            // did not account for, which is two kinds of row:
+            //
+            //   1. Field no longer in the registry (K24 ITEM 1). detect_account
+            //      only visits registry fields, so a row for a removed field
+            //      survives even when its account WAS evaluated, and without
+            //      this it would stay open/dismissed forever — visible in no
+            //      card, counted nowhere, never resolvable. Closed as
+            //      superseded / field_removed. Keyed on "not in the registry",
+            //      never on a named field, so removing any future field needs
+            //      no manual cleanup: the next run closes its rows. Checked
+            //      first, because "the field is gone" is the truer reason even
+            //      when the account is also no longer tracked.
+            //   2. Account this run did not evaluate (unlinked, deactivated,
+            //      deleted, now staff): the records are no longer a tracked
+            //      pair. Closed as superseded / relinked.
+            //
+            // A row for a registered field on an evaluated account never
+            // reaches here: detect_account() removed it from $live.
             foreach ($live as $row) {
-                if (!isset($evaluated[(int) $row['wp_user_id']])) {
-                    if ($store->close($row, MealsDB_Sync_Conflicts::STATUS_SUPERSEDED, 'relinked', $now)) {
-                        $stats['conflicts']['superseded']++;
-                    } else {
-                        $stats['store_errors']++;
-                    }
+                if (!MealsDB_Sync_Registry::has((string) $row['field'])) {
+                    $resolution = 'field_removed';
+                } elseif (!isset($evaluated[(int) $row['wp_user_id']])) {
+                    $resolution = 'relinked';
+                } else {
+                    continue;
+                }
+                if ($store->close($row, MealsDB_Sync_Conflicts::STATUS_SUPERSEDED, $resolution, $now)) {
+                    $stats['conflicts']['superseded']++;
+                } else {
+                    $stats['store_errors']++;
                 }
             }
 
@@ -777,7 +798,7 @@ final class MealsDB_Sync_Reconciler {
      *
      * MealsDB_Event_Log scrubs context by KEY: any key named like a
      * sensitive column (client_phone_1, client_email, street_name, the
-     * alternate-contact fields — about ten of the 27 synced fields) has its
+     * alternate-contact fields — about ten of the 25 synced fields) has its
      * value replaced with '[redacted:non-scalar]'. Our per-field values are
      * plain counts, not PII, but keyed by the bare column they were redacted,
      * hiding exactly the numbers the operator reviews. The prefix keeps the

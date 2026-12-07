@@ -55,13 +55,11 @@ $expected_two_way = [
     'delivery_area_name' => ['meta', 'shipping_address_2', 'text'],
     'service_center_charged' => ['meta', 'service_centre_charged', 'text'],
     'payment_method' => ['meta', 'payment_method', 'text'],
-    'delivery_frequency' => ['meta', 'delivery_frequency', 'integer'],
-    'ordering_frequency' => ['meta', 'ordering_frequency', 'integer'],
     'service_id' => ['meta', 'service_id', 'text'],
     'service_commence_date' => ['meta', 'commence_date', 'date'],
     'expected_termination_date' => ['meta', 'service_termination_date', 'date'],
 ];
-chk($R::two_way_columns() === array_keys($expected_two_way), 'registry: exactly the 26 two-way columns, in table order');
+chk($R::two_way_columns() === array_keys($expected_two_way), 'registry: exactly the 24 two-way columns, in table order');
 foreach ($expected_two_way as $col => [$type, $key, $cmp]) {
     $f = $R::get($col);
     chk($f !== null && $f['wp']['type'] === $type && $f['wp']['key'] === $key,
@@ -73,7 +71,14 @@ foreach ($expected_two_way as $col => [$type, $key, $cmp]) {
 $ini = $R::get('delivery_initials');
 chk($ini !== null && $ini['direction'] === $R::TO_WP_ONLY, 'registry: delivery_initials is to_wp_only');
 chk($ini !== null && $ini['wp']['key'] === 'nickname', 'registry: delivery_initials -> nickname');
-chk(count($R::fields()) === 27, 'registry: 26 two-way + 1 one-way = 27 entries');
+chk(count($R::fields()) === 25, 'registry: 24 two-way + 1 one-way = 25 entries');
+
+// K24 ITEM 1: the frequencies are out of the sync, in both directions.
+foreach (['delivery_frequency', 'ordering_frequency'] as $col) {
+    chk(!$R::has($col) && $R::get($col) === null, "K24: $col is not a registry field");
+    chk($R::label($col) === $col, "K24: $col has no registry label");
+}
+chk(defined('MealsDB_Sync_Comparator::INTEGER'), 'K24: the INTEGER comparator is kept for future fields');
 chk(!in_array('delivery_initials', $R::two_way_columns(), true), 'registry: delivery_initials never two-way');
 
 // ITEM 4: address_2 pair.
@@ -174,6 +179,8 @@ chk(!$C::equals('postal', 'E1C4B5', 'E1C4B6'), 'postal: different codes differ')
 chk($C::equals('code', ' nb', 'NB'), 'code: case/trim');
 
 // integer
+// No registry field uses INTEGER since K24 ITEM 1; these are the comparator's
+// own tests (T43 and integer equality moved here from the sync-level tests).
 chk($C::equals('integer', '2', ' 02 '), 'integer: leading zeros / trim');
 chk(!$C::equals('integer', '2', '3'), 'integer: different values differ');
 chk($C::is_blank('integer', '0') && $C::is_blank('integer', ''), "integer: '' and '0' are blank");

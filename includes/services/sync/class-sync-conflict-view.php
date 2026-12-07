@@ -69,11 +69,18 @@ final class MealsDB_Sync_Conflict_View {
 
         $table = str_replace('`', '``', MealsDB_DB::get_table_name(MealsDB_Tables::SYNC_CONFLICTS));
 
-        $status_rows = $wpdb->get_results(
+        // K24 ITEM 1: every count and list is restricted to fields still in
+        // the registry. A live row for a removed field (until the next
+        // nightly's sweep closes it as field_removed) must not count an
+        // account, nor produce a card with no conflict on it.
+        $registered = array_keys(MealsDB_Sync_Registry::fields());
+        $in_fields  = self::registered_fields_sql();
+
+        $status_rows = $wpdb->get_results($wpdb->prepare(
             "SELECT status, COUNT(DISTINCT wp_user_id) AS n FROM `{$table}`
-              WHERE status IN ('open', 'dismissed') GROUP BY status",
-            ARRAY_A
-        );
+              WHERE status IN ('open', 'dismissed') AND {$in_fields} GROUP BY status",
+            ...$registered
+        ), ARRAY_A);
         if (!is_array($status_rows)) {
             $out['error'] = __('The conflict store could not be read. If the plugin was just updated, load any admin page once so the schema upgrade can run.', 'meals-db');
             return $out;
@@ -83,15 +90,16 @@ final class MealsDB_Sync_Conflict_View {
         }
 
         $field_rows = $wpdb->get_results($wpdb->prepare(
-            "SELECT field, COUNT(*) AS n FROM `{$table}` WHERE status = %s GROUP BY field",
-            $status
+            "SELECT field, COUNT(*) AS n FROM `{$table}` WHERE status = %s AND {$in_fields} GROUP BY field",
+            $status,
+            ...$registered
         ), ARRAY_A);
         foreach ((array) $field_rows as $row) {
             $out['field_counts'][(string) $row['field']] = (int) $row['n'];
         }
 
-        $where = 'status = %s';
-        $args  = [$status];
+        $where = "status = %s AND {$in_fields}";
+        $args  = array_merge([$status], $registered);
         if ($field !== '') {
             $where .= ' AND field = %s';
             $args[] = $field;
@@ -143,6 +151,31 @@ final class MealsDB_Sync_Conflict_View {
         }
 
         return $out;
+    }
+
+    /**
+     * `field IN (%s, ...)` with one placeholder per registry column, for
+     * $wpdb->prepare() with array_keys(MealsDB_Sync_Registry::fields()) as
+     * the arguments. K24 ITEM 1: the one place the "registered fields only"
+     * restriction is spelled, shared by the listing and the dashboard count.
+     */
+    public static function registered_fields_sql(): string {
+        return 'field IN (' . implode(', ', array_fill(0, count(MealsDB_Sync_Registry::fields()), '%s')) . ')';
+    }
+
+    /**
+     * Accounts with at least one OPEN conflict on a registered field (the
+     * dashboard's "Review sync conflicts (N accounts)"). Null when the store
+     * cannot be read (table missing before the schema upgrade).
+     */
+    public static function open_account_count(): ?int {
+        global $wpdb;
+        $table = str_replace('`', '``', MealsDB_DB::get_table_name(MealsDB_Tables::SYNC_CONFLICTS));
+        $n = $wpdb->get_var($wpdb->prepare(
+            "SELECT COUNT(DISTINCT wp_user_id) FROM `{$table}` WHERE status = 'open' AND " . self::registered_fields_sql(),
+            ...array_keys(MealsDB_Sync_Registry::fields())
+        ));
+        return $n === null ? null : (int) $n;
     }
 
     /**
@@ -243,11 +276,15 @@ final class MealsDB_Sync_Conflict_View {
         $out = [];
         foreach ($sides as $side => $value) {
             $reason = '';
-            if ($extra_mural) {
+            if ($field === null) {
+                // K24 ITEM 1: not (or no longer) a synced field. Checked first:
+                // is_blank() throws for a column outside the registry.
+                $reason = __('This field is no longer synced.', 'meals-db');
+            } elseif ($extra_mural) {
                 $reason = MealsDB_Sync_Resolver::extra_mural_message();
             } elseif (MealsDB_Sync_Registry::is_blank($column, $side === 'wp' ? 'wp' : 'meals', $value)) {
                 $reason = __('This side is blank.', 'meals-db');
-            } elseif ($field === null || !MealsDB_Sync_Comparator::parses($field['comparator'], $value)) {
+            } elseif (!MealsDB_Sync_Comparator::parses($field['comparator'], $value)) {
                 $reason = __('This value is not valid for this field.', 'meals-db');
             } elseif ($shadow && MealsDB_Sync_Resolver::writes_wp($column, $side, $wp, $meals)) {
                 $reason = __('Shadow mode is on: WordPress cannot be changed.', 'meals-db');
@@ -323,6 +360,14 @@ final class MealsDB_Sync_Conflict_View {
         if ($row === null) {
             // Closed since the page loaded, or not this account's conflict.
             return self::result(false, 'not_found', __('This conflict is no longer open. Reload the page.', 'meals-db'));
+        }
+        if (!MealsDB_Sync_Registry::has((string) $row['field'])) {
+            // K24 ITEM 1: the field was taken out of the sync. Every action
+            // below reads the registry entry (dismiss dereferences its 'wp'
+            // descriptor; undismiss would reopen a row nothing can resolve),
+            // so refuse before any of them. The nightly closes the row as
+            // superseded / field_removed.
+            return self::result(false, 'field_removed', __('This field is no longer synced. The conflict will be closed by the next nightly scan.', 'meals-db'));
         }
 
         switch ($action) {

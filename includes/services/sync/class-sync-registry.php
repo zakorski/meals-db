@@ -108,9 +108,12 @@ final class MealsDB_Sync_Registry {
                 'derived'     => ['delivery_area_zone'],
             ]],
             ['payment_method',            'meta', 'payment_method',            $C::TEXT,        false],
-            // Stored as INT by the migration ((int) cast).
-            ['delivery_frequency',        'meta', 'delivery_frequency',        $C::INTEGER,     false],
-            ['ordering_frequency',        'meta', 'ordering_frequency',        $C::INTEGER,     false],
+            // K24 ITEM 1: delivery_frequency and ordering_frequency were here
+            // (INTEGER comparator). Removed at the operator's request: each
+            // system keeps its own value and the sync neither compares nor
+            // writes either one. Their live conflict rows are closed by the
+            // reconciler's removed-field sweep (superseded / field_removed).
+            // MealsDB_Sync_Comparator::INTEGER is kept for a future field.
             ['service_id',                'meta', 'service_id',                $C::TEXT,        false],
             ['service_commence_date',     'meta', 'commence_date',             $C::DATE,        false],
             ['expected_termination_date', 'meta', 'service_termination_date',  $C::DATE,        false],
@@ -177,8 +180,6 @@ final class MealsDB_Sync_Registry {
             'delivery_area_name'        => __('Delivery Area', 'meals-db'),
             'service_center_charged'    => __('Service Centre Charged', 'meals-db'),
             'payment_method'            => __('Payment Method', 'meals-db'),
-            'delivery_frequency'        => __('Delivery Frequency', 'meals-db'),
-            'ordering_frequency'        => __('Ordering Frequency', 'meals-db'),
             'service_id'                => __('Service ID', 'meals-db'),
             'service_commence_date'     => __('Service Commence Date', 'meals-db'),
             'expected_termination_date' => __('Expected Termination Date', 'meals-db'),
@@ -198,7 +199,7 @@ final class MealsDB_Sync_Registry {
         return isset(self::fields()[$column]);
     }
 
-    /** @return string[] Columns synced in both directions (the 26). */
+    /** @return string[] Columns synced in both directions (the 24; K24 removed the two frequencies). */
     public static function two_way_columns(): array {
         return array_keys(array_filter(self::fields(), static function (array $f): bool {
             return $f['direction'] === self::TWO_WAY;

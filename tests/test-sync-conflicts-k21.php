@@ -63,8 +63,10 @@ chk($r['outcome'] === 'conflict' && $r['unrecognised'] === ['meals on wheels'], 
 // T20 / T42 / T43.
 chk($o('service_commence_date', '202409-02-03', [10 => '2024-09-02'])['outcome'] === 'conflict', 'T20: unparseable vs real date -> conflict');
 chk($o('service_commence_date', '202409-02-03', [10 => ''])['outcome'] === 'conflict', 'T42: unparseable never fills a blank DATE');
-chk($o('delivery_frequency', '2 weeks', [10 => ''])['outcome'] === 'conflict', 'T43: non-integer never fills a blank INT');
-chk($o('delivery_frequency', '2', [10 => '02'])['outcome'] === 'equal', 'integer: 2 == 02');
+// T43 (non-integer never fills) and integer equality used delivery_frequency,
+// which K24 ITEM 1 took out of the registry. No registry field uses the
+// INTEGER comparator now; both cases are covered directly against
+// MealsDB_Sync_Comparator in test-sync-registry-k21.php Part 3.
 chk($o('service_commence_date', '202409-02-03', [10 => '202409-02-03'])['outcome'] === 'equal', 'identical garbage both sides: equal, no phantom conflict');
 
 // T33 / T34: multi-client accounts.
