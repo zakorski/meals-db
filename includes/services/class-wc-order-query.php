@@ -58,6 +58,194 @@ class MealsDB_WC_Order_Query {
     }
 
     /**
+     * The statuses excluded from every order projection — public read of the
+     * single source above, for callers that classify an order they already
+     * hold (the K26 "orders on no slip" warning) instead of querying.
+     *
+     * @return string[]
+     */
+    public static function excluded_order_statuses(): array {
+        return self::EXCLUDED_ORDER_STATUSES;
+    }
+
+    /**
+     * Attach to each order row everything MealsDB_Order_Zone::slip_fields()
+     * reads from the ORDER (directive K26: slips read the order):
+     *
+     *   shipping_first_name, shipping_last_name, shipping_address_1,
+     *   shipping_zone_raw (shipping address_2), shipping_city,
+     *   shipping_postcode, shipping_phone, billing_first_name,
+     *   billing_last_name, billing_phone, payment_method, and the five
+     *   MealsDB_Order_Zone::ORDER_META values under their row keys.
+     *
+     * Batched: TWO queries for the whole set, never one per order.
+     *   1. wc_orders LEFT JOIN wc_order_addresses twice (shipping, billing).
+     *      (address_type, order_id) is UNIQUE in HPOS, so these joins cannot
+     *      multiply rows.
+     *   2. One IN() read of wc_orders_meta for the five keys. This is NOT a
+     *      JOIN on purpose: (order_id, meta_key) is not unique, and a stray
+     *      duplicate meta row would multiply the order — the same reason the
+     *      selects below use a correlated subquery. First row (lowest id) wins.
+     *
+     * Every key is always present on every row ('' when the order has no
+     * value), so a consumer never has to tell "absent" from "blank".
+     *
+     * @param array<int, array<string, mixed>> $orders Rows carrying order_id.
+     * @return array<int, array<string, mixed>>
+     */
+    public function attach_slip_columns(array $orders): array {
+        if (empty($orders)) {
+            return $orders;
+        }
+
+        $address_keys = [
+            'shipping_first_name', 'shipping_last_name', 'shipping_address_1',
+            'shipping_zone_raw', 'shipping_city', 'shipping_postcode', 'shipping_phone',
+            'billing_first_name', 'billing_last_name', 'billing_phone', 'payment_method',
+        ];
+        $meta_row_keys = [];
+        foreach (MealsDB_Order_Zone::ORDER_META as $meta_key => [$row_key]) {
+            $meta_row_keys[$meta_key] = $row_key;
+        }
+
+        $order_ids = array_values(array_unique(array_filter(array_map(static function ($o) {
+            return (int) ($o['order_id'] ?? 0);
+        }, $orders))));
+
+        $columns = [];
+        if (!empty($order_ids)) {
+            $orders_table    = $this->orders_table();
+            $addresses_table = $this->order_addresses_table();
+            $meta_table      = $this->orders_meta_table();
+            $placeholders    = implode(',', array_fill(0, count($order_ids), '%d'));
+
+            $rows = $this->wpdb->get_results($this->wpdb->prepare(
+                "SELECT
+                    o.id              AS order_id,
+                    o.payment_method  AS payment_method,
+                    sa.first_name     AS shipping_first_name,
+                    sa.last_name      AS shipping_last_name,
+                    sa.address_1      AS shipping_address_1,
+                    sa.address_2      AS shipping_zone_raw,
+                    sa.city           AS shipping_city,
+                    sa.postcode       AS shipping_postcode,
+                    sa.phone          AS shipping_phone,
+                    ba.first_name     AS billing_first_name,
+                    ba.last_name      AS billing_last_name,
+                    ba.phone          AS billing_phone
+                 FROM {$orders_table} o
+                 LEFT JOIN {$addresses_table} sa
+                    ON sa.order_id = o.id AND sa.address_type = 'shipping'
+                 LEFT JOIN {$addresses_table} ba
+                    ON ba.order_id = o.id AND ba.address_type = 'billing'
+                 WHERE o.id IN ({$placeholders})",
+                $order_ids
+            ), ARRAY_A);
+            if (is_array($rows)) {
+                foreach ($rows as $r) {
+                    $oid = (int) ($r['order_id'] ?? 0);
+                    if ($oid > 0 && !isset($columns[$oid])) {
+                        $columns[$oid] = $r;
+                    }
+                }
+            }
+
+            $key_placeholders = implode(',', array_fill(0, count($meta_row_keys), '%s'));
+            $meta_rows = $this->wpdb->get_results($this->wpdb->prepare(
+                "SELECT order_id, meta_key, meta_value
+                 FROM {$meta_table}
+                 WHERE order_id IN ({$placeholders})
+                    AND meta_key IN ({$key_placeholders})
+                 ORDER BY id ASC",
+                array_merge($order_ids, array_keys($meta_row_keys))
+            ), ARRAY_A);
+            if (is_array($meta_rows)) {
+                foreach ($meta_rows as $r) {
+                    $oid     = (int) ($r['order_id'] ?? 0);
+                    $row_key = $meta_row_keys[(string) ($r['meta_key'] ?? '')] ?? null;
+                    if ($oid > 0 && $row_key !== null && !isset($columns[$oid][$row_key])) {
+                        $columns[$oid][$row_key] = (string) ($r['meta_value'] ?? '');
+                    }
+                }
+            }
+        }
+
+        foreach ($orders as &$order) {
+            $oid = (int) ($order['order_id'] ?? 0);
+            foreach (array_merge($address_keys, array_values($meta_row_keys)) as $key) {
+                $order[$key] = (string) ($columns[$oid][$key] ?? '');
+            }
+        }
+        unset($order);
+
+        return $orders;
+    }
+
+    /**
+     * WP user ids owning a candidate order that carries a shipping address_2,
+     * with those raw address_2 values (directive K26, slip client selection).
+     *
+     * A client whose ORDER was moved to another zone must be pulled into that
+     * zone's run even though their profile says otherwise — the same job
+     * get_user_ids_with_delivery_date_override() does for a moved date. The
+     * caller normalises each value with MealsDB_Order_Zone::order_zone() and
+     * decides which zones matter; this only narrows to orders that could be
+     * on a slip in [$start_date, $end_date]:
+     *
+     *   - shop_order, status not excluded, with a customer;
+     *   - created in [$created_from, $end_date] (the lookback window
+     *     MealsDB_Delivery_Slip_Generator::get_orders_for_delivery_range()
+     *     uses) OR carrying a _delivery_date inside the range.
+     *
+     * One query for the whole run, never one per client.
+     *
+     * @return array<int, string[]> wp_user_id => distinct raw shipping address_2 values.
+     */
+    public function get_shipping_zones_by_user(string $created_from, string $start_date, string $end_date): array {
+        $orders_table    = $this->orders_table();
+        $addresses_table = $this->order_addresses_table();
+        $meta_table      = $this->orders_meta_table();
+
+        $exclude_statuses    = self::EXCLUDED_ORDER_STATUSES;
+        $status_placeholders = implode(',', array_fill(0, count($exclude_statuses), '%s'));
+        $end_exclusive       = gmdate('Y-m-d', strtotime($end_date . ' +1 day UTC'));
+
+        $sql = "
+            SELECT DISTINCT o.customer_id, sa.address_2
+            FROM {$orders_table} o
+            INNER JOIN {$addresses_table} sa
+                ON sa.order_id = o.id AND sa.address_type = 'shipping'
+            WHERE o.type = 'shop_order'
+                AND o.customer_id > 0
+                AND o.status NOT IN ({$status_placeholders})
+                AND sa.address_2 IS NOT NULL AND sa.address_2 <> ''
+                AND (
+                    (o.date_created_gmt >= %s AND o.date_created_gmt < %s)
+                    OR EXISTS (
+                        SELECT 1 FROM {$meta_table} dd
+                        WHERE dd.order_id = o.id
+                            AND dd.meta_key = '_delivery_date'
+                            AND dd.meta_value >= %s AND dd.meta_value <= %s
+                    )
+                )
+        ";
+        $params = array_merge($exclude_statuses, [$created_from, $end_exclusive, $start_date, $end_date]);
+        $rows   = $this->wpdb->get_results($this->wpdb->prepare($sql, $params), ARRAY_A);
+
+        $map = [];
+        if (is_array($rows)) {
+            foreach ($rows as $r) {
+                $uid = (int) ($r['customer_id'] ?? 0);
+                $raw = (string) ($r['address_2'] ?? '');
+                if ($uid > 0 && $raw !== '') {
+                    $map[$uid][] = $raw;
+                }
+            }
+        }
+        return $map;
+    }
+
+    /**
      * Batch-fetch one HPOS order meta value for many orders.
      *
      * Used by the weekend-slip selection (FOLLOW-UP DIRECTIVE B ITEM 2) to read
@@ -294,7 +482,9 @@ class MealsDB_WC_Order_Query {
         }
         unset($order);
 
-        return $orders;
+        // K26: slips read the order — carry its name/address/phones/payment
+        // method and MealsDB slip meta on every row (two batched queries).
+        return $this->attach_slip_columns($orders);
     }
 
     /**
@@ -372,7 +562,9 @@ class MealsDB_WC_Order_Query {
                 $ordered[] = $by_id[$oid];
             }
         }
-        return $ordered;
+        // K26: a frozen batch's MEMBERSHIP is fixed, its content is not — the
+        // reprint prints the order's current name/address/zone like any slip.
+        return $this->attach_slip_columns($ordered);
     }
 
     /**
@@ -478,7 +670,8 @@ class MealsDB_WC_Order_Query {
         }
         unset($row);
 
-        return $rows;
+        // K26: same order-sourced slip columns as the creation-window fetch.
+        return $this->attach_slip_columns($rows);
     }
 
     /**
@@ -566,6 +759,76 @@ class MealsDB_WC_Order_Query {
         $rows     = $this->wpdb->get_col($prepared);
 
         return is_array($rows) ? array_values(array_filter(array_map('intval', $rows))) : [];
+    }
+
+    /**
+     * Candidate orders for the "orders on no slip" warning (directive K26
+     * ITEM 5), across ALL customers: every non-excluded shop_order with a
+     * customer that was created on or after $created_from, or whose
+     * _delivery_date falls in [$override_start, $override_end].
+     *
+     * Rows have the get_orders_with_items_for_users() shape (items + the K26
+     * slip columns) plus `delivery_date_override` (the raw _delivery_date
+     * meta, '' when absent). A fixed number of queries for the whole set —
+     * never one per order. This is a REPORTING read: it decides nothing about
+     * slip membership.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function get_orders_with_items_for_slip_check(string $created_from, string $override_start, string $override_end): array {
+        $orders_table = $this->orders_table();
+        $meta_table   = $this->orders_meta_table();
+
+        $exclude_statuses    = self::EXCLUDED_ORDER_STATUSES;
+        $status_placeholders = implode(',', array_fill(0, count($exclude_statuses), '%s'));
+
+        $sql = "
+            SELECT
+                o.id              AS order_id,
+                o.customer_id     AS wp_user_id,
+                o.status,
+                o.date_created_gmt,
+                o.total_amount,
+                o.tax_amount,
+                (
+                    SELECT dd.meta_value
+                    FROM {$meta_table} dd
+                    WHERE dd.order_id = o.id AND dd.meta_key = '_delivery_date'
+                    ORDER BY dd.id ASC
+                    LIMIT 1
+                ) AS delivery_date_override
+            FROM {$orders_table} o
+            WHERE o.type = 'shop_order'
+                AND o.customer_id > 0
+                AND o.status NOT IN ({$status_placeholders})
+                AND (
+                    o.date_created_gmt >= %s
+                    OR EXISTS (
+                        SELECT 1 FROM {$meta_table} d2
+                        WHERE d2.order_id = o.id
+                            AND d2.meta_key = '_delivery_date'
+                            AND d2.meta_value >= %s AND d2.meta_value <= %s
+                    )
+                )
+            ORDER BY o.date_created_gmt ASC
+        ";
+        $params = array_merge($exclude_statuses, [$created_from, $override_start, $override_end]);
+        $rows   = $this->wpdb->get_results($this->wpdb->prepare($sql, $params), ARRAY_A);
+        if (!is_array($rows) || empty($rows)) {
+            return [];
+        }
+
+        $items_by_order = [];
+        foreach ($this->get_order_items(array_map('intval', array_column($rows, 'order_id'))) as $item) {
+            $items_by_order[(int) $item['order_id']][] = $item;
+        }
+        foreach ($rows as &$row) {
+            $row['items']                  = $items_by_order[(int) $row['order_id']] ?? [];
+            $row['delivery_date_override'] = (string) ($row['delivery_date_override'] ?? '');
+        }
+        unset($row);
+
+        return $this->attach_slip_columns($rows);
     }
 
     /**
@@ -711,6 +974,11 @@ class MealsDB_WC_Order_Query {
      */
     private function orders_meta_table(): string {
         return $this->wpdb->prefix . 'wc_orders_meta';
+    }
+
+    /** HPOS order addresses: one row per (order_id, address_type). */
+    private function order_addresses_table(): string {
+        return $this->wpdb->prefix . 'wc_order_addresses';
     }
 
     /**

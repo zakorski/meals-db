@@ -19,8 +19,12 @@
  * WHAT THE HANDLER DOES, once per order however many times it fires:
  *   - stamps _mealsdb_wallclock_created = gmdate() if absent (the entry time
  *     Quick Order orders already carry; date_created is not touched);
+ *   - stamps the five MealsDB-only slip fields from the client profile when
+ *     absent (K26: the order is filled from the profile at creation);
  *   - writes _delivery_date when it is blank and a delivery day resolves —
- *     never over an existing value;
+ *     never over an existing value. The day is the order's EFFECTIVE day
+ *     (MealsDB_Order_Zone::effective_day): the order's shipping zone day when
+ *     that zone differs from the profile's, else the client's day;
  *   - after a date write, re-places the order in the allocation ledger
  *     (MealsDB_Allocation_Engine::reallocate_after_delivery_date_change, the
  *     same call the manual override save makes) and audit-logs the write;
@@ -159,6 +163,15 @@ final class MealsDB_Online_Order_Defaults {
             $dirty = true;
         }
 
+        // K26 ITEM 3: fill the order from the profile. The five MealsDB-only
+        // slip fields are stamped when absent — whether or not a delivery date
+        // is set below — so the slip reads them from the order. Never
+        // overwrites; blank profile values are not written.
+        [$client, $reason] = self::load_client((int) $order->get_customer_id());
+        if ($client !== null && !empty(MealsDB_Order_Zone::stamp_order($order, $client))) {
+            $dirty = true;
+        }
+
         $existing = trim((string) $order->get_meta('_delivery_date', true));
         if ($existing !== '') {
             // Never overwrite a delivery date, whoever set it.
@@ -168,7 +181,21 @@ final class MealsDB_Online_Order_Defaults {
             return ['status' => 'skipped_has_date'];
         }
 
-        [$day, $reason] = self::resolve_delivery_day((int) $order->get_customer_id());
+        // K26 ITEM 4: the day comes from the ORDER's effective zone — the
+        // shipping address_2 the customer checked out with when it is a zone
+        // that differs from the profile's, else the client's own day — through
+        // the one resolver slips use, so the default date lands on a day the
+        // order's zone actually delivers.
+        $day = null;
+        if ($client !== null) {
+            $shipping_zone = method_exists($order, 'get_shipping_address_2')
+                ? (string) $order->get_shipping_address_2()
+                : null;
+            $day = MealsDB_Order_Zone::effective_day($shipping_zone, $client);
+            if ($day === null) {
+                $reason = self::R_NO_DAY;
+            }
+        }
         $date = $day !== null
             ? MealsDB_Date_Calculator::next_delivery_date_after(self::placement_date($order), $day)
             : null;
@@ -198,12 +225,14 @@ final class MealsDB_Online_Order_Defaults {
     }
 
     /**
-     * The customer's delivery day, through the same client lookup and day
-     * precedence Quick Order uses.
+     * The customer's active client row, through the same client lookup Quick
+     * Order uses. Carries what the delivery-day resolver needs (delivery_day,
+     * delivery_area_name) and the profile values stamped onto the order
+     * (K26). None of these columns is encrypted.
      *
-     * @return array{0: ?string, 1: ?string} [day, reason-code when null]
+     * @return array{0: ?array<string, mixed>, 1: ?string} [client row, reason-code when null]
      */
-    private static function resolve_delivery_day(int $customer_id): array {
+    private static function load_client(int $customer_id): array {
         if ($customer_id <= 0) {
             return [null, self::R_NO_CUSTOMER];
         }
@@ -215,11 +244,12 @@ final class MealsDB_Online_Order_Defaults {
         global $wpdb;
         $table = str_replace('`', '``', MealsDB_DB::get_table_name(MealsDB_Tables::CLIENTS));
         $row   = $wpdb->get_row($wpdb->prepare(
-            "SELECT delivery_day, delivery_area_name FROM `{$table}` WHERE client_id = %d LIMIT 1",
+            "SELECT delivery_day, delivery_area_name, delivery_initials, client_type,
+                    alternate_contact_name, alternate_contact_phone_1, alternate_contact_phone_2
+             FROM `{$table}` WHERE client_id = %d LIMIT 1",
             $client_id
         ), ARRAY_A);
-        $day = is_array($row) ? MealsDB_Zone_Day::delivery_day_for_client($row) : null;
-        return $day !== null ? [$day, null] : [null, self::R_NO_DAY];
+        return is_array($row) ? [$row, null] : [null, self::R_NO_CLIENT];
     }
 
     /**

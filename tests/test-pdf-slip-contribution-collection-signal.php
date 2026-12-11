@@ -6,8 +6,8 @@
  *
  * MealsDB_Order_Fees::apply_to_order bills the client_contribution fee product
  * (rendered as SKU CONT) onto EXACTLY ONE order per client per billing month
- * (an atomic claim). MealsDB_Slip_PDF_Generator::order_carries_contribution()
- * is the authoritative "collect the contribution on this delivery" signal: it
+ * (an atomic claim). MealsDB_Order_Zone::slip_fields()['contribution_line_present']
+ * (K26; formerly MealsDB_Slip_PDF_Generator::order_carries_contribution()) is the authoritative "collect the contribution on this delivery" signal: it
  * returns true iff the delivered order's line items include that product. This
  * cannot over-collect (only one order carries the line) or under-collect (that
  * order gets delivered), and makes billed == collected.
@@ -22,12 +22,14 @@
 require_once __DIR__ . '/fixtures/pdf-slip-bootstrap.php';
 pdf_slip_reset_globals();
 
-$ref = new ReflectionMethod('MealsDB_Slip_PDF_Generator', 'order_carries_contribution');
-$ref->setAccessible(true);
-
+// K26: the signal now lives in the single order-field resolver
+// (MealsDB_Order_Zone::slip_fields -> contribution_line_present), which the
+// driver block reads; the generator's private order_carries_contribution()
+// was folded into it. Same contract, same cases.
 $CONTRIB_ID = 5675;
-$call = static function (array $order, int $contrib_id) use ($ref) {
-    return $ref->invoke(null, $order, $contrib_id);
+$call = static function (array $order, int $contrib_id) {
+    $fields = MealsDB_Order_Zone::slip_fields($order, [], ['client_contribution' => $contrib_id, 'delivery_fee' => 0]);
+    return $fields['contribution_line_present'];
 };
 
 $failures = 0;

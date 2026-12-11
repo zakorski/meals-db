@@ -1141,6 +1141,15 @@ class MealsDB_Quick_Order_Ajax {
         // which is when WC fixes the tax location.
         $client_row   = $client_id > 0 ? (new MealsDB_Clients_Repository())->get_client_by_id($client_id) : null;
         $tax_province = self::apply_client_address_to_order($order, $client_row);
+        // K26 ITEM 3: fill the order from the profile. The native fields
+        // (name, address, phones) were just written above; these are the five
+        // MealsDB-only fields a slip prints (initials, alternate contact,
+        // client type). Written from the CURRENT profile on a new order and on
+        // a clone (a clone rebuilds from the profile); never over a value the
+        // order already carries (a reopened draft keeps its edits).
+        if (is_array($client_row)) {
+            MealsDB_Order_Zone::stamp_order($order, $client_row);
+        }
         if ($tax_province === '') {
             // Do NOT silently fall back to the store base. Record the order and
             // client so an unknown tax region is visible, not quietly mis-priced.

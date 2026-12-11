@@ -107,11 +107,58 @@ class MealsDB_Slip_Batch_Page {
         echo '<div class="wrap">';
         echo '<h1>' . esc_html__('Meals DB — Packing Slips', 'meals-db') . '</h1>';
 
+        self::render_unslipped_panel();
         self::render_generate_form();
         self::render_history_table();
         self::render_on_demand_section();
 
         echo '</div>';
+    }
+
+    // -----------------------------------------------------------------
+    // Orders not on any slip (directive K26 ITEM 5)
+    // -----------------------------------------------------------------
+
+    /**
+     * Warn about orders that will land on NO slip — a live order for an
+     * active client whose zone has no delivery day, whose delivery date
+     * cannot be worked out, or whose date is on a day its zone does not
+     * deliver. Before K26 these were silent (orders 31570 / 31369). Hidden
+     * when there are none. The list comes from MealsDB_Unslipped_Orders::find()
+     * in a fixed number of queries; the order link is built from the id so
+     * the panel adds no per-order lookup.
+     */
+    private static function render_unslipped_panel(): void {
+        $rows = MealsDB_Unslipped_Orders::find();
+        if (empty($rows)) {
+            return;
+        }
+
+        echo '<div class="notice notice-error inline" id="mealsdb-unslipped-orders" style="margin:12px 0;padding:8px 12px;">';
+        echo '<h2 style="margin:4px 0;">' . esc_html__('Orders not on any slip', 'meals-db') . '</h2>';
+        echo '<p class="description">'
+            . esc_html__('These orders will not print on any zone batch. Open the order and correct its zone (shipping address line 2) or its delivery date.', 'meals-db')
+            . '</p>';
+        echo '<table class="widefat striped" style="max-width:960px;"><thead><tr>'
+            . '<th>' . esc_html__('Order', 'meals-db') . '</th>'
+            . '<th>' . esc_html__('Client', 'meals-db') . '</th>'
+            . '<th>' . esc_html__('Zone', 'meals-db') . '</th>'
+            . '<th>' . esc_html__('Delivery date', 'meals-db') . '</th>'
+            . '<th>' . esc_html__('Reason', 'meals-db') . '</th>'
+            . '</tr></thead><tbody>';
+        foreach ($rows as $row) {
+            $order_id = (int) $row['order_id'];
+            // HPOS order-edit URL (the site is HPOS-exclusive).
+            $url = admin_url('admin.php?page=wc-orders&action=edit&id=' . $order_id);
+            echo '<tr>'
+                . '<td><a href="' . esc_url($url) . '">#' . esc_html((string) $order_id) . '</a></td>'
+                . '<td>' . esc_html((string) $row['client_name']) . '</td>'
+                . '<td>' . esc_html((string) $row['zone']) . '</td>'
+                . '<td>' . esc_html($row['delivery_date'] !== '' ? (string) $row['delivery_date'] : '—') . '</td>'
+                . '<td>' . esc_html((string) $row['reason']) . '</td>'
+                . '</tr>';
+        }
+        echo '</tbody></table></div>';
     }
 
     // -----------------------------------------------------------------

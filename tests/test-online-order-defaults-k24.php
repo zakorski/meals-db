@@ -22,6 +22,9 @@
  *   - resolve_delivery_prefill() output unchanged (it now shares the
  *     delivery-day precedence helper).
  *   - the badge helper (is_online / badge_text).
+ *   - K26: the day is the order's EFFECTIVE day (its shipping zone's day when
+ *     that zone differs from the profile's), and the five MealsDB-only slip
+ *     fields are stamped from the profile when absent.
  *
  * Run: php tests/test-online-order-defaults-k24.php
  */
@@ -86,6 +89,9 @@ class WC_Order {
     public array $notes = [];
     public int $saves = 0;
     public int $set_date_created_calls = 0;
+    /** K26: the order's shipping address_2 (its zone, when it is one). */
+    public string $shipping_address_2 = '';
+    public function get_shipping_address_2() { return $this->shipping_address_2; }
     public function __construct(
         public int $id, public string $created_via, public int $customer_id,
         public string $created_utc, array $meta = []
@@ -117,7 +123,8 @@ class wpdb {
                 return ['client_id' => $c['client_id']];
             }
             if (strpos($q, 'client_id = %d') !== false && (int) $c['client_id'] === (int) $a[0]) {
-                return ['delivery_day' => $c['delivery_day'], 'delivery_area_name' => $c['delivery_area_name']];
+                // The whole row: K26 also reads the profile values it stamps.
+                return $c;
             }
         }
         return null;
@@ -332,6 +339,76 @@ $ord = new WC_Order(701, 'store-api', 100, '2026-12-07 15:00:00');
 $threw = false;
 try { $r = $O::on_store_api_order_processed($ord); } catch (\Throwable $e) { $threw = true; }
 chk(!$threw, 'ledger failure: no exception reaches checkout');
+
+// ===========================================================================
+// K26: the day comes from the ORDER's effective zone; the order is stamped
+// from the profile.
+// ===========================================================================
+// Schedule here: Zone 1 Thursday, Zone 5 Friday. Client 50 is in Zone 1 with a
+// STORED day of Wednesday (stale against the schedule, and it still wins while
+// the order is in the client's own zone).
+$db->clients[] = [
+    'client_id' => 50, 'wp_user_id' => 500, 'active' => 1, 'delivery_day' => 'Wednesday', 'delivery_area_name' => 'Zone 1',
+    'delivery_initials' => 'ABC', 'client_type' => 'SDNB', 'alternate_contact_name' => 'Pat Doe',
+    'alternate_contact_phone_1' => '506-555-0001', 'alternate_contact_phone_2' => '',
+];
+$k26_stamps = [
+    '_mealsdb_delivery_initials' => 'ABC', '_mealsdb_alt_contact_name' => 'Pat Doe',
+    '_mealsdb_alt_contact_phone_1' => '506-555-0001', '_mealsdb_client_type' => 'SDNB',
+];
+$k26_meta = static fn(WC_Order $o) => array_intersect_key($o->meta, MealsDB_Order_Zone::ORDER_META);
+
+// Same zone on the order -> the client's stored day (Mon 12-07 -> Wed 12-09).
+reset_all();
+$ord = new WC_Order(801, 'store-api', 500, '2026-12-07 15:00:00');
+$ord->shipping_address_2 = 'Zone 1';
+$O::handle($ord, $O::HOOK_STORE_API);
+eq($ord->meta['_delivery_date'] ?? null, '2026-12-09', 'K26: order in the client zone uses the client stored day');
+eq($k26_meta($ord), $k26_stamps, 'K26: the non-blank profile values are stamped; the blank phone 2 is not written');
+
+// No zone on the order -> same.
+reset_all();
+$ord = new WC_Order(802, 'checkout', 500, '2026-12-07 15:00:00');
+$O::handle($ord, $O::HOOK_CLASSIC);
+eq($ord->meta['_delivery_date'] ?? null, '2026-12-09', 'K26: no order zone falls back to the client day');
+
+// A different zone on the order -> THAT zone's scheduled day (Friday 12-11),
+// not the profile's Wednesday.
+reset_all();
+$ord = new WC_Order(803, 'store-api', 500, '2026-12-07 15:00:00');
+$ord->shipping_address_2 = ' zone 5 ';
+$O::handle($ord, $O::HOOK_STORE_API);
+eq($ord->meta['_delivery_date'] ?? null, '2026-12-11', 'K26: order shipping zone differs -> its scheduled day, not the profile day');
+eq(MealsDB_Allocation_Engine::$calls, [803], 'K26: order re-placed in the ledger on the zone-day date');
+
+// An unscheduled order zone -> no date (the profile day is NOT used for a
+// zone it does not belong to), note + event as for any no-day order.
+reset_all();
+$ord = new WC_Order(804, 'store-api', 500, '2026-12-07 15:00:00');
+$ord->shipping_address_2 = 'Zone 9';
+$r = $O::handle($ord, $O::HOOK_STORE_API);
+eq([$r['status'], $r['reason'] ?? null], ['no_date', 'no_delivery_day'], 'K26: unscheduled order zone -> no date');
+chk(!isset($ord->meta['_delivery_date']) && count($ord->notes) === 1, 'K26: unscheduled order zone -> blank date, one note');
+eq($k26_meta($ord), $k26_stamps, 'K26: stamped even when no date could be set');
+
+// Existing meta is never overwritten; an order that already has a date is
+// still stamped.
+reset_all();
+$ord = new WC_Order(805, 'store-api', 500, '2026-12-07 15:00:00',
+    ['_delivery_date' => '2026-12-20', '_mealsdb_delivery_initials' => 'ZZZ']);
+eq($O::handle($ord, $O::HOOK_STORE_API)['status'], 'skipped_has_date', 'K26: existing date still skipped');
+eq($k26_meta($ord), ['_mealsdb_delivery_initials' => 'ZZZ'] + $k26_stamps, 'K26: existing initials kept, the rest stamped');
+eq($ord->saves, 1, 'K26: stamps saved once');
+// A re-fire in a later request writes nothing more.
+reset_all();
+$O::handle($ord, $O::HOOK_STORE_API);
+eq($ord->saves, 1, 'K26: re-fire stamps nothing and does not save');
+
+// No active client -> nothing to stamp from.
+reset_all();
+$ord = new WC_Order(806, 'store-api', 999, '2026-12-07 15:00:00');
+$O::handle($ord, $O::HOOK_STORE_API);
+eq($k26_meta($ord), [], 'K26: no client -> no stamps');
 
 // Registration: both hooks, one handler each, right arities.
 $GLOBALS['actions'] = [];

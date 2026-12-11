@@ -64,8 +64,14 @@ class MealsDB_Delivery_Slip_Generator {
         // date is not their delivery_day weekday — for a Saturday override
         // NO client matches by weekday, so without this clause the
         // overridden order could never reach a slip at all.
+        // K26: also the owners of orders whose SHIPPING zone delivers on this
+        // weekday — a Wednesday client's order moved to a Friday zone must be
+        // reachable from Friday's slips.
         [$where, $params] = self::client_where_with_override_owners(
-            $this->order_query->get_user_ids_with_delivery_date_override($delivery_date, $delivery_date),
+            array_merge(
+                $this->order_query->get_user_ids_with_delivery_date_override($delivery_date, $delivery_date),
+                $this->shipping_zone_owner_ids_for_day($day_lower, $delivery_date, $delivery_date)
+            ),
             $day_lower
         );
         $sql = $wpdb->prepare(
@@ -128,8 +134,14 @@ class MealsDB_Delivery_Slip_Generator {
         // are in ENCRYPTED_CLIENT_COLUMNS, so no decrypt step is needed.
         // Override owners join by user ID regardless of weekday (Section D
         // rule 11) — same clause as get_clients_for_delivery_date().
+        // K26: also the owners of orders whose SHIPPING zone delivers on this
+        // weekday — a Wednesday client's order moved to a Friday zone must be
+        // reachable from Friday's slips.
         [$where, $params] = self::client_where_with_override_owners(
-            $this->order_query->get_user_ids_with_delivery_date_override($delivery_date, $delivery_date),
+            array_merge(
+                $this->order_query->get_user_ids_with_delivery_date_override($delivery_date, $delivery_date),
+                $this->shipping_zone_owner_ids_for_day($day_lower, $delivery_date, $delivery_date)
+            ),
             $day_lower
         );
         $sql = $wpdb->prepare(
@@ -182,7 +194,7 @@ class MealsDB_Delivery_Slip_Generator {
      * @return array{0: string, 1: array<int, int|string>} [WHERE sql, params]
      */
     private static function client_where_with_override_owners(array $override_uids, string $day_lower): array {
-        $override_uids = array_values(array_filter(array_map('intval', $override_uids)));
+        $override_uids = array_values(array_unique(array_filter(array_map('intval', $override_uids))));
         if (empty($override_uids)) {
             return [
                 'WHERE active = 1 AND wp_user_id > 0 AND LOWER(delivery_day) = %s',
@@ -198,20 +210,137 @@ class MealsDB_Delivery_Slip_Generator {
     }
 
     /**
+     * The first creation date a slip for $start_date can draw an order from.
+     *
+     * DIRECTIVE delivery-date-next-week-rule: an order delivered on D was
+     * created during the PRECEDING calendar week (Monday-based). The latest
+     * that creation week's Monday can be is D - offset - 7, where offset is
+     * the delivery weekday's distance from Monday (0 for Mon … 6 for Sun). The
+     * worst case is a Sunday delivery (offset = 6): prior Monday = D - 13. A
+     * fixed 14-day lookback is delivery-day-agnostic and never under-counts;
+     * the per-order occurrence filter is authoritative, so a generous window
+     * only costs a few extra candidate rows.
+     *
+     * One definition, shared by the order fetch and the K26 shipping-zone
+     * owner lookup so the two can never look at different candidates.
+     */
+    private static function lookback_start(string $start_date): string {
+        return gmdate('Y-m-d', strtotime($start_date . ' -14 days UTC'));
+    }
+
+    /**
+     * Normalised shipping zones ("Zone N") of the candidate orders for a run,
+     * per owner (directive K26). One order query for the whole run.
+     *
+     * @return array<int, string[]> wp_user_id => distinct normalised zones.
+     */
+    private function shipping_zones_by_owner(string $start_date, string $end_date): array {
+        if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $start_date)
+            || !preg_match('/^\d{4}-\d{2}-\d{2}$/', $end_date)
+            || $start_date > $end_date) {
+            return [];
+        }
+        $out = [];
+        $raw = $this->order_query->get_shipping_zones_by_user(self::lookback_start($start_date), $start_date, $end_date);
+        foreach ($raw as $uid => $values) {
+            foreach ((array) $values as $value) {
+                $zone = MealsDB_Order_Zone::order_zone((string) $value);
+                if ($zone !== null) {
+                    $out[(int) $uid][$zone] = $zone;
+                }
+            }
+        }
+        return array_map('array_values', $out);
+    }
+
+    /**
+     * Owners of candidate orders whose shipping zone is SCHEDULED on
+     * $day_lower — the date-mode extra owners (directive K26).
+     *
+     * @return int[]
+     */
+    private function shipping_zone_owner_ids_for_day(string $day_lower, string $start_date, string $end_date): array {
+        $uids = [];
+        foreach ($this->shipping_zones_by_owner($start_date, $end_date) as $uid => $zones) {
+            foreach ($zones as $zone) {
+                if (MealsDB_Zone_Day::day_for_zone($zone) === $day_lower) {
+                    $uids[] = (int) $uid;
+                    break;
+                }
+            }
+        }
+        return $uids;
+    }
+
+    /**
+     * Client WHERE clause + prepare() params for a zone run (directive K26).
+     *
+     * Profile-zone clients as before, PLUS — when the run's date range is
+     * known — the owners of candidate orders whose shipping zone is one of
+     * $zone_names. Those owners are selected by wp_user_id with active = 1,
+     * regardless of their own zone or day, exactly as override owners are in
+     * date mode: their client row is needed to build the slip, and
+     * get_orders_for_delivery_range()'s zone filter then keeps only the
+     * orders that really belong to this run (an extra owner's other orders,
+     * still in their own zone, do not leak in).
+     *
+     * With no extra owners the clause is the original one, unchanged.
+     *
+     * @return array{0: string, 1: array<int, int|string>} [WHERE sql, params]
+     */
+    private function client_where_for_zones(array $zone_names, ?string $start_date, ?string $end_date): array {
+        $zone_names   = array_values($zone_names);
+        $placeholders = implode(',', array_fill(0, count($zone_names), '%s'));
+
+        $extra = [];
+        if ($start_date !== null && $end_date !== null) {
+            foreach ($this->shipping_zones_by_owner($start_date, $end_date) as $uid => $zones) {
+                foreach ($zones as $zone) {
+                    if (MealsDB_Order_Zone::zone_in($zone, $zone_names)) {
+                        $extra[] = (int) $uid;
+                        break;
+                    }
+                }
+            }
+            $extra = array_values(array_unique(array_filter($extra)));
+        }
+
+        if (empty($extra)) {
+            return [
+                "WHERE active = 1 AND wp_user_id > 0 AND delivery_area_name IN ({$placeholders})",
+                $zone_names,
+            ];
+        }
+        $uid_placeholders = implode(',', array_fill(0, count($extra), '%d'));
+        return [
+            "WHERE active = 1 AND wp_user_id > 0
+               AND (delivery_area_name IN ({$placeholders}) OR wp_user_id IN ({$uid_placeholders}))",
+            array_merge($zone_names, $extra),
+        ];
+    }
+
+    /**
      * Get active clients in the specified zones (for zone-based mode).
      *
-     * @param array $zone_names Zone names to include (e.g. ['Zone 1', 'Zone 3']).
+     * K26: given the run's date range, the result also includes the owners of
+     * orders whose SHIPPING zone is one of $zone_names, whatever their own
+     * profile zone (see client_where_for_zones()). Without the dates it is the
+     * profile-zone set only.
+     *
+     * @param array       $zone_names Zone names to include (e.g. ['Zone 1', 'Zone 3']).
+     * @param string|null $start_date Y-m-d run start (inclusive), or null.
+     * @param string|null $end_date   Y-m-d run end (inclusive), or null.
      * @return array<int, array<string, mixed>> Keyed by wp_user_id.
      */
-    public function get_clients_for_zones(array $zone_names): array {
+    public function get_clients_for_zones(array $zone_names, ?string $start_date = null, ?string $end_date = null): array {
         global $wpdb;
 
         if (empty($zone_names)) {
             return [];
         }
 
-        $table        = MealsDB_DB::get_table_name(MealsDB_Tables::CLIENTS);
-        $placeholders = implode(',', array_fill(0, count($zone_names), '%s'));
+        $table = MealsDB_DB::get_table_name(MealsDB_Tables::CLIENTS);
+        [$where, $params] = $this->client_where_for_zones($zone_names, $start_date, $end_date);
 
         // delivery_day is required so the zone/range slip can map each order
         // to its delivery occurrence via delivery_occurrence_for_order
@@ -225,8 +354,8 @@ class MealsDB_Delivery_Slip_Generator {
                     client_type, delivery_fee, payment_method,
                     delivery_day, delivery_frequency
              FROM `{$table}`
-             WHERE active = 1 AND wp_user_id > 0 AND delivery_area_name IN ({$placeholders})",
-            ...$zone_names
+             {$where}",
+            ...$params
         );
 
         $rows = $wpdb->get_results($sql, ARRAY_A);
@@ -249,15 +378,15 @@ class MealsDB_Delivery_Slip_Generator {
      * @param array $zone_names Zone names to include.
      * @return array<int, array<string, mixed>> Keyed by wp_user_id.
      */
-    public function get_clients_for_zones_driver(array $zone_names): array {
+    public function get_clients_for_zones_driver(array $zone_names, ?string $start_date = null, ?string $end_date = null): array {
         global $wpdb;
 
         if (empty($zone_names)) {
             return [];
         }
 
-        $table        = MealsDB_DB::get_table_name(MealsDB_Tables::CLIENTS);
-        $placeholders = implode(',', array_fill(0, count($zone_names), '%s'));
+        $table = MealsDB_DB::get_table_name(MealsDB_Tables::CLIENTS);
+        [$where, $params] = $this->client_where_for_zones($zone_names, $start_date, $end_date);
 
         // delivery_day drives the delivery-occurrence filter for the zone/range
         // slip (GUI-SLIP-RANGE). delivery_frequency is still selected for
@@ -279,8 +408,8 @@ class MealsDB_Delivery_Slip_Generator {
                     alternate_contact_phone_1, alternate_contact_phone_2,
                     delivery_day, delivery_frequency
              FROM `{$table}`
-             WHERE active = 1 AND wp_user_id > 0 AND delivery_area_name IN ({$placeholders})",
-            ...$zone_names
+             {$where}",
+            ...$params
         );
 
         $rows = $wpdb->get_results($sql, ARRAY_A);
@@ -454,9 +583,14 @@ class MealsDB_Delivery_Slip_Generator {
      *                                                      but no longer affects occurrence).
      * @param string                           $start_date Y-m-d range start (inclusive).
      * @param string                           $end_date   Y-m-d range end (inclusive).
-     * @return array<int, array<string, mixed>> Orders (with items) delivered in the range.
+     * @param string[]|null                    $zone_names K26: when given, keep only orders whose
+     *                                                      EFFECTIVE zone is one of these
+     *                                                      (case-insensitive). Null = no zone filter
+     *                                                      (date mode, the order audit).
+     * @return array<int, array<string, mixed>> Orders (with items) delivered in the range,
+     *                                          each carrying delivery_occurrence and effective_zone.
      */
-    public function get_orders_for_delivery_range(array $clients, string $start_date, string $end_date): array {
+    public function get_orders_for_delivery_range(array $clients, string $start_date, string $end_date, ?array $zone_names = null): array {
         if (empty($clients)) {
             return [];
         }
@@ -468,20 +602,10 @@ class MealsDB_Delivery_Slip_Generator {
             return [];
         }
 
-        // DIRECTIVE delivery-date-next-week-rule: an order delivered on D was
-        // created during the PRECEDING calendar week (Monday-based). The latest
-        // that creation week's Monday can be is D - offset - 7, where offset is
-        // the delivery weekday's distance from Monday (0 for Mon … 6 for Sun).
-        // The worst case is a Sunday delivery (offset = 6): prior Monday = D - 13.
-        // We use a fixed 14-day lookback so the window is delivery-day-agnostic
-        // and never under-counts. frequency no longer drives the window width
-        // (frequency has no effect on occurrence under the new rule).
-        // The per-order occurrence filter below is authoritative; a generous
-        // window only costs a few extra candidate rows.
-        $window_start = gmdate(
-            'Y-m-d',
-            strtotime($start_date . ' -14 days UTC')
-        );
+        // Fixed 14-day creation lookback — see lookback_start(). frequency no
+        // longer drives the window width (it has no effect on occurrence under
+        // the following-week rule).
+        $window_start = self::lookback_start($start_date);
 
         $candidates = $this->order_query->get_orders_with_items_for_users(
             array_keys($clients),
@@ -532,7 +656,7 @@ class MealsDB_Delivery_Slip_Generator {
 
         // DIRECTIVE slips-exclude-non-delivery-orders: resolve the
         // non-deliverable product id set ONCE, before the per-order loop.
-        $non_deliverable = $this->non_deliverable_product_ids();
+        $non_deliverable = self::non_deliverable_product_id_set();
 
         $matched = [];
         foreach ($by_id as $oid => $order) {
@@ -555,6 +679,20 @@ class MealsDB_Delivery_Slip_Generator {
                 continue;
             }
 
+            // K26: the order's EFFECTIVE zone — its own shipping zone when it
+            // has one, else the client's. Carried on the row for the slip and
+            // the order audit. In a zone run this is the membership test: an
+            // order moved to another zone leaves its profile zone's run and
+            // joins the other zone's, and an extra owner (pulled in for one
+            // re-zoned order) does not bring their home-zone orders along.
+            // Applied BEFORE the override branch — a date override decides the
+            // day, never the zone.
+            $shipping_zone = isset($order['shipping_zone_raw']) ? (string) $order['shipping_zone_raw'] : null;
+            $order['effective_zone'] = MealsDB_Order_Zone::effective_zone($shipping_zone, $client);
+            if ($zone_names !== null && !MealsDB_Order_Zone::zone_in($order['effective_zone'], $zone_names)) {
+                continue;
+            }
+
             // Rule 9: a well-formed override is authoritative for slip
             // MEMBERSHIP, not just the printed header. In range → selected
             // on the override date; out of range → excluded outright (it
@@ -570,8 +708,15 @@ class MealsDB_Delivery_Slip_Generator {
                 continue;
             }
 
+            // K26: the computed occurrence uses the order's EFFECTIVE day —
+            // the client's day when the order is in the client's zone, the
+            // order zone's scheduled day when it was moved (null if that zone
+            // is unscheduled: the order has no computed date and is surfaced
+            // by the "orders on no slip" warning instead).
             $created    = (string) ($order['date_created_gmt'] ?? '');
-            $occurrence = self::delivery_occurrence_for_order($created, $client);
+            $occurrence = self::delivery_occurrence_for_order($created, [
+                'delivery_day' => (string) (MealsDB_Order_Zone::effective_day($shipping_zone, $client) ?? ''),
+            ]);
             // Y-m-d strings compare correctly with lexical >=/<=.
             if ($occurrence !== null && $occurrence >= $start_date && $occurrence <= $end_date) {
                 // Carry the computed occurrence onto the order so the slip
@@ -608,7 +753,7 @@ class MealsDB_Delivery_Slip_Generator {
      *
      * @return array<int, true> Excluded product ids, keyed for O(1) lookup.
      */
-    private function non_deliverable_product_ids(): array {
+    public static function non_deliverable_product_id_set(): array {
         $excluded = [];
 
         $fee_ids = (class_exists('MealsDB_Invoice_Generator')

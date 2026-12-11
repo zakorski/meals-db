@@ -657,13 +657,23 @@ class MealsDB_Admin_UI {
         }
 
         $stored  = MealsDB_Delivery_Date_Advisor::sanitize_ymd((string) $wc_order->get_meta('_delivery_date', true));
+
+        // K26 ITEM 5: the expected day is the ORDER's — its effective zone's
+        // day (MealsDB_Order_Zone::effective_day), not the profile's. An order
+        // moved to Zone 6 is expected on Zone 6's day; warning that it is off
+        // the client's own day would flag exactly the correction the operator
+        // just made. With no active client the day is unknown (weekend check
+        // only), as before.
+        $client       = MealsDB_Unslipped_Orders::active_client_for_user((int) $wc_order->get_customer_id());
+        $expected_day = $client !== null
+            ? MealsDB_Order_Zone::effective_day((string) $wc_order->get_shipping_address_2(), $client)
+            : null;
         $warning = '';
         if ($stored !== '') {
-            $warning = MealsDB_Delivery_Date_Advisor::warning_for(
-                $stored,
-                MealsDB_Delivery_Date_Advisor::expected_day_for_wp_user((int) $wc_order->get_customer_id())
-            );
+            $warning = MealsDB_Delivery_Date_Advisor::warning_for($stored, $expected_day);
         }
+        // An order that will be on NO slip is not an advisory — say so in red.
+        $unslipped = MealsDB_Unslipped_Orders::reason_for_order($wc_order, $client);
 
         wp_nonce_field('mealsdb_delivery_date_save', 'mealsdb_delivery_date_nonce');
         ?>
@@ -684,6 +694,12 @@ class MealsDB_Admin_UI {
             </span>
             <?php if ($warning !== '') : ?>
                 <span class="description" style="color:#996800;"><?php echo esc_html($warning); ?></span>
+            <?php endif; ?>
+            <?php if ($unslipped !== null) : ?>
+                <span class="description mealsdb-unslipped-notice" style="display:block;color:#b32d2e;font-weight:600;"><?php
+                    /* translators: %s: why the order is on no slip */
+                    echo esc_html(sprintf(__('This order will not appear on any slip: %s.', 'meals-db'), $unslipped));
+                ?></span>
             <?php endif; ?>
         </p>
         <?php

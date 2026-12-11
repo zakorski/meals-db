@@ -122,6 +122,8 @@ add_action('plugins_loaded', function () {
     MealsDB_Allocation_Hooks::init();
     // K24 ITEM 3: default the delivery date of orders placed on the website.
     MealsDB_Online_Order_Defaults::register_hooks();
+    // K26 ITEM 3: per-order "Delivery details (Meals DB)" box on the order-edit screen.
+    MealsDB_Order_Slip_Fields::register_hooks();
     MealsDB_Private_Intake::init();
 
     // Task engine (Phase R1 + R2).

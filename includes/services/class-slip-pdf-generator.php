@@ -108,8 +108,10 @@ class MealsDB_Slip_PDF_Generator {
         string $start_date,
         string $end_date
     ): string {
-        $clients = $this->client_query->get_clients_for_zones($zone_names);
-        $orders  = $this->fetch_orders_for_clients($clients, $start_date, $end_date);
+        // K26: a zone run is selected on each order's EFFECTIVE zone, so the
+        // zones go to both the client query (extra owners) and the order filter.
+        $clients = $this->client_query->get_clients_for_zones($zone_names, $start_date, $end_date);
+        $orders  = $this->fetch_orders_for_clients($clients, $start_date, $end_date, '', '', $zone_names);
         $slips   = $this->build_slips($orders, $clients, false);
         return $this->render_pdf($slips, false);
     }
@@ -126,8 +128,8 @@ class MealsDB_Slip_PDF_Generator {
         string $start_date,
         string $end_date
     ): string {
-        $clients = $this->client_query->get_clients_for_zones_driver($zone_names);
-        $orders  = $this->fetch_orders_for_clients($clients, $start_date, $end_date);
+        $clients = $this->client_query->get_clients_for_zones_driver($zone_names, $start_date, $end_date);
+        $orders  = $this->fetch_orders_for_clients($clients, $start_date, $end_date, '', '', $zone_names);
         $slips   = $this->build_slips($orders, $clients, true);
         return $this->render_pdf($slips, true);
     }
@@ -136,7 +138,7 @@ class MealsDB_Slip_PDF_Generator {
     // Pipeline
     // -----------------------------------------------------------------
 
-    private function fetch_orders_for_clients(array $clients, string $start_date, string $end_date, string $created_start = '', string $created_end = ''): array {
+    private function fetch_orders_for_clients(array $clients, string $start_date, string $end_date, string $created_start = '', string $created_end = '', ?array $zone_names = null): array {
         if (empty($clients)) {
             return [];
         }
@@ -150,7 +152,9 @@ class MealsDB_Slip_PDF_Generator {
         // delivery dates — only MAJ-6's single-date path had the fix. A slip
         // is about what ships on a day, so an order-ahead order must land on
         // the slip for the day it is DELIVERED.
-        $orders = $this->client_query->get_orders_for_delivery_range($clients, $start_date, $end_date);
+        // K26: $zone_names (zone runs only) narrows to orders whose EFFECTIVE
+        // zone is in the run; null (date mode) applies no zone filter.
+        $orders = $this->client_query->get_orders_for_delivery_range($clients, $start_date, $end_date, $zone_names);
 
         // Optionally narrow to orders ENTERED within a window, on top of the
         // delivery-occurrence selection above. Bounds are UTC datetime strings
@@ -266,12 +270,18 @@ class MealsDB_Slip_PDF_Generator {
         $additional_notes = $this->fetch_customer_note($order_id);
         $display_number   = $this->resolve_order_display_number($order_id);
 
+        // K26: every printed field comes from the ORDER, with the client
+        // profile only as the fallback for a field the order does not carry.
+        // One resolver (MealsDB_Order_Zone::slip_fields) for the packer slip,
+        // the driver block and the doc 4 snapshot.
+        $fields = MealsDB_Order_Zone::slip_fields($order, $client, $fee_ids);
+
         $slip = [
             // K25: carried so the Midland batch path can freeze membership by
             // WC order ID (order_ids in the batch payload). No renderer reads it.
             'order_id'         => $order_id,
-            'initials'         => (string) ($client['delivery_initials'] ?? ''),
-            'zone'             => (string) ($client['delivery_area_name'] ?? ''),
+            'initials'         => (string) $fields['initials'],
+            'zone'             => (string) $fields['zone'],
             'order_number'     => '#' . $display_number,
             'delivery_date'    => $this->format_long_date($delivery_dt),
             'items'            => $items,
@@ -282,7 +292,7 @@ class MealsDB_Slip_PDF_Generator {
         ];
 
         if ($include_driver) {
-            $slip['driver'] = $this->build_driver_block($order, $client, $delivery_dt, $fee_ids);
+            $slip['driver'] = $this->build_driver_block($order, $fields);
         }
 
         return $slip;
@@ -399,17 +409,21 @@ class MealsDB_Slip_PDF_Generator {
 
     /**
      * Build the driver-only block on a slip.
+     *
+     * K26: every input is the order-sourced $fields from
+     * MealsDB_Order_Zone::slip_fields() — name, address, phones, payment
+     * method, fee, contribution, alternate contact and client type. The
+     * collect FORMULAS are unchanged; they now receive the order's values.
+     *
+     * @param array<string, mixed> $order  Order row (order_id, items).
+     * @param array<string, mixed> $fields MealsDB_Order_Zone::slip_fields() result.
      */
-    private function build_driver_block(array $order, array $client, string $delivery_date, array $fee_ids): array {
-        $client_type_raw = (string) ($client['client_type'] ?? '');
+    private function build_driver_block(array $order, array $fields): array {
+        $client_type_raw = (string) ($fields['client_type'] ?? '');
         $client_type     = strtolower($client_type_raw);
 
-        $first_name = (string) ($client['first_name'] ?? '');
-        $last_name  = (string) ($client['last_name'] ?? '');
-        $name       = trim($first_name . ' ' . $last_name);
-
-        $delivery_fee  = (float) ($client['delivery_fee'] ?? 0);
-        $contribution  = (float) ($client['client_contribution'] ?? 0);
+        $delivery_fee  = (float) ($fields['delivery_fee'] ?? 0);
+        $contribution  = (float) ($fields['client_contribution'] ?? 0);
 
         $order_id  = (int) ($order['order_id'] ?? 0);
         $wc_order  = $order_id > 0 && function_exists('wc_get_order') ? wc_get_order($order_id) : null;
@@ -417,13 +431,14 @@ class MealsDB_Slip_PDF_Generator {
         $subtotal       = 0.0;
         $tax            = 0.0;
         $total          = 0.0;
-        $payment_method = (string) ($client['payment_method'] ?? '');
+        // K26: the ORDER's payment method wins, then the client's (slip_fields
+        // applies that precedence — the reverse of pre-K26). The WC object is
+        // only the last resort for a row that carried neither.
+        $payment_method = (string) ($fields['payment_method'] ?? '');
         if ($wc_order instanceof WC_Order) {
             $subtotal       = (float) $wc_order->get_subtotal();
             $tax            = (float) $wc_order->get_total_tax();
             $total          = (float) $wc_order->get_total();
-            // Prefer the client's configured payment method; fall back
-            // to whatever WC recorded if the client row is missing it.
             if ($payment_method === '') {
                 $payment_method = (string) $wc_order->get_payment_method();
             }
@@ -444,10 +459,8 @@ class MealsDB_Slip_PDF_Generator {
             // already 1 by the time the first slip generated, and the door
             // contribution was silently never collected. Keying off the
             // delivered order's own line items makes billed == collected.
-            $collect_contribution = self::order_carries_contribution(
-                $order,
-                (int) ($fee_ids['client_contribution'] ?? 0)
-            );
+            // K26: slip_fields() reports the line's presence and its amount.
+            $collect_contribution = !empty($fields['contribution_line_present']);
             $gov = MealsDB_Collection_Calculator::for_government(
                 $delivery_fee,
                 $contribution,
@@ -472,62 +485,34 @@ class MealsDB_Slip_PDF_Generator {
         }
 
         // Secondary phone + alternate contact (Midland doc 4 / resolved open
-        // item, 2026-06-26). These fields exist on meals_clients but are absent
-        // for many clients — carry them through ONLY when populated; the doc 4
-        // renderer skips empties so a blank field never prints a stray label.
-        // The existing daily driver slip ignores these extra keys, so adding
-        // them here is non-breaking.
+        // item, 2026-06-26). Absent for many clients — carried through ONLY
+        // when populated; the doc 4 renderer skips empties so a blank field
+        // never prints a stray label. The existing daily driver slip ignores
+        // these extra keys, so adding them here is non-breaking.
         // K20: a placeholder in _1 must not shadow a real number in _2 — the
         // same fallback rule resolve_order_phones() uses, so the slip and the
         // order agree on the contact.
-        $contact_phone = MealsDB_Phone::dialable_or_empty((string) ($client['alternate_contact_phone_1'] ?? ''));
+        $contact_phone = MealsDB_Phone::dialable_or_empty((string) ($fields['alt_contact_phone_1'] ?? ''));
         if ($contact_phone === '') {
-            $contact_phone = MealsDB_Phone::dialable_or_empty((string) ($client['alternate_contact_phone_2'] ?? ''));
+            $contact_phone = MealsDB_Phone::dialable_or_empty((string) ($fields['alt_contact_phone_2'] ?? ''));
         }
 
         return [
-            'client_name'     => $name,
-            'street'          => (string) ($client['delivery_street_name'] ?? ''),
-            'city'            => (string) ($client['delivery_city'] ?? ''),
-            // Doc 4 address line = street; city + postal. delivery_postal_code
-            // is the delivery-address group's postal (matches street/city above).
-            'postal'          => (string) ($client['delivery_postal_code'] ?? ''),
-            'phone'           => (string) ($client['client_phone_1'] ?? ''),
-            'phone_secondary' => (string) ($client['client_phone_2'] ?? ''),
-            'contact_name'    => (string) ($client['alternate_contact_name'] ?? ''),
+            'client_name'     => (string) ($fields['client_name'] ?? ''),
+            // Doc 4 address line = street; city + postal — one unit, from the
+            // order's shipping address or (whole) from the profile.
+            'street'          => (string) ($fields['street'] ?? ''),
+            'city'            => (string) ($fields['city'] ?? ''),
+            'postal'          => (string) ($fields['postal'] ?? ''),
+            'phone'           => (string) ($fields['phone'] ?? ''),
+            'phone_secondary' => (string) ($fields['phone_secondary'] ?? ''),
+            'contact_name'    => (string) ($fields['alt_contact_name'] ?? ''),
             'contact_phone'   => $contact_phone,
             'client_type'     => $client_type_raw !== '' ? $client_type_raw : 'Private',
             'breakdown'       => $breakdown,
             'collect_amount'  => $collect_amount,
             'collect_label'   => 'Collect: $' . number_format($collect_amount, 2, '.', ''),
         ];
-    }
-
-    /**
-     * Whether the delivered order carries the monthly client-contribution fee
-     * line (the client_contribution fee product, rendered as SKU CONT).
-     *
-     * This is the authoritative "collect the contribution on this delivery"
-     * signal (see build_driver_block). MealsDB_Order_Fees::apply_to_order bills
-     * that product onto EXACTLY ONE order per client per billing month via an
-     * atomic claim, so the driver collects the contribution once — on that
-     * order's delivery — with no possibility of over- or under-collection.
-     *
-     * This replaced the previous contribution_applied summary-flag lookup (and
-     * the MIN(delivery_date) fallback), which read state set at ORDER time,
-     * before any delivery, and so silently suppressed door collection for every
-     * government client whose fee path had run.
-     */
-    private static function order_carries_contribution(array $order, int $contribution_product_id): bool {
-        if ($contribution_product_id <= 0) {
-            return false;
-        }
-        foreach (($order['items'] ?? []) as $item) {
-            if ((int) ($item['wc_product_id'] ?? 0) === $contribution_product_id) {
-                return true;
-            }
-        }
-        return false;
     }
 
     // -----------------------------------------------------------------
@@ -982,8 +967,10 @@ CSS;
         string $created_end = '',
         array $exclude_order_ids = []
     ): array {
-        $clients = $this->client_query->get_clients_for_zones_driver($zone_names);
-        $orders  = $this->fetch_orders_for_clients($clients, $start_date, $end_date, $created_start, $created_end);
+        // K26: effective-zone selection — also what the K25 weekend run's
+        // candidates are drawn from.
+        $clients = $this->client_query->get_clients_for_zones_driver($zone_names, $start_date, $end_date);
+        $orders  = $this->fetch_orders_for_clients($clients, $start_date, $end_date, $created_start, $created_end, $zone_names);
 
         if (!empty($exclude_order_ids)) {
             $excluded = array_flip(array_map('intval', $exclude_order_ids));
@@ -1458,8 +1445,8 @@ HTML;
      * @param array $batch decoded batch: ['orders'=>array, 'created_at'=>UTC, ...]
      */
     public function generate_packing_slips_combined(string $zone_name, string $delivery_date, array $batch, string $created_start = '', string $created_end = ''): string {
-        $clients = $this->client_query->get_clients_for_zones([$zone_name]);
-        $orders  = $this->fetch_orders_for_clients($clients, $delivery_date, $delivery_date, $created_start, $created_end);
+        $clients = $this->client_query->get_clients_for_zones([$zone_name], $delivery_date, $delivery_date);
+        $orders  = $this->fetch_orders_for_clients($clients, $delivery_date, $delivery_date, $created_start, $created_end, [$zone_name]);
         $slips   = $this->build_slips($orders, $clients, false);
         $html    = $this->render_packing_slips_combined_html($zone_name, $delivery_date, $batch, $slips);
         return $this->render_with_dompdf($html);
@@ -1555,8 +1542,8 @@ HTML;
      * @return array<int,int>
      */
     public function doc2_page_counts(string $zone_name, string $delivery_date, string $created_start = '', string $created_end = ''): array {
-        $clients = $this->client_query->get_clients_for_zones([$zone_name]);
-        $orders  = $this->fetch_orders_for_clients($clients, $delivery_date, $delivery_date, $created_start, $created_end);
+        $clients = $this->client_query->get_clients_for_zones([$zone_name], $delivery_date, $delivery_date);
+        $orders  = $this->fetch_orders_for_clients($clients, $delivery_date, $delivery_date, $created_start, $created_end, [$zone_name]);
         $slips   = $this->build_slips($orders, $clients, false);
         return self::doc2_counts_for_slips($slips);
     }

@@ -93,6 +93,13 @@ if (!class_exists('FakeOrderQueryWithOverrides')) {
         public function get_user_ids_with_delivery_date_override(string $start_date, string $end_date): array {
             return $this->override_owner_uids;
         }
+
+        // K26: the shipping-zone owner lookup. No order in this file carries
+        // a shipping zone, so the client set is the override-owner one above
+        // (zone-moved orders are covered by tests/test-order-zone-k26.php).
+        public function get_shipping_zones_by_user(string $created_from, string $start_date, string $end_date): array {
+            return [];
+        }
     }
 }
 

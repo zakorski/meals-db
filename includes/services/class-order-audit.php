@@ -66,6 +66,11 @@ class MealsDB_Order_Audit {
             $generator = new MealsDB_Delivery_Slip_Generator(
                 new MealsDB_WC_Order_Query($wpdb)
             );
+            // K26: no zone filter here — the audit covers every zone — but the
+            // selection still computes each order's delivery date from its
+            // EFFECTIVE day (an order moved to another zone is audited in the
+            // week it is actually delivered). delivery_area_name is selected
+            // above because that comparison needs the client's zone.
             $orders = $generator->get_orders_for_delivery_range($clients, $week_start, $week_end);
 
             // SKU is NOT in meals_clients/meals_products; resolve it from the QO
@@ -103,7 +108,7 @@ class MealsDB_Order_Audit {
         // record that was never linked to a WP user — those have no orders.
         $rows = $wpdb->get_results(
             "SELECT client_id, wp_user_id, first_name, last_name,
-                    delivery_area_zone, delivery_day, delivery_frequency
+                    delivery_area_zone, delivery_area_name, delivery_day, delivery_frequency
              FROM `{$table}`
              WHERE active = 1 AND wp_user_id > 0",
             ARRAY_A
