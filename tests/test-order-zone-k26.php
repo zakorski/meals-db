@@ -119,7 +119,7 @@ function k26_order(int $id, int $uid, string $created, string $zone_raw = '', st
         'shipping_zone_raw' => $zone_raw, 'shipping_city' => '', 'shipping_postcode' => '', 'shipping_phone' => '',
         'billing_first_name' => '', 'billing_last_name' => '', 'billing_phone' => '', 'payment_method' => '',
         'mealsdb_delivery_initials' => '', 'mealsdb_alt_contact_name' => '', 'mealsdb_alt_contact_phone_1' => '',
-        'mealsdb_alt_contact_phone_2' => '', 'mealsdb_client_type' => '',
+        'mealsdb_alt_contact_phone_2' => '', 'mealsdb_client_type' => '', 'mealsdb_payment_method' => '',
     ];
     $row['_override'] = $override;
     $GLOBALS['K26']['orders'][$id] = $row;
@@ -361,7 +361,7 @@ $all_order = [
     ],
     'shipping_first_name' => 'Olive', 'shipping_last_name' => 'Order', 'shipping_address_1' => '9 Order Ave',
     'shipping_zone_raw' => 'zone 6', 'shipping_city' => 'Dieppe', 'shipping_postcode' => 'E1A 9Z9', 'shipping_phone' => '506-555-0202',
-    'billing_first_name' => 'Bill', 'billing_last_name' => 'Payer', 'billing_phone' => '506-555-0201', 'payment_method' => 'cash',
+    'billing_first_name' => 'Bill', 'billing_last_name' => 'Payer', 'billing_phone' => '506-555-0201', 'payment_method' => 'cod', 'mealsdb_payment_method' => 'cash',
     'mealsdb_delivery_initials' => 'ORD', 'mealsdb_alt_contact_name' => 'Alt Order',
     'mealsdb_alt_contact_phone_1' => '506-555-0203', 'mealsdb_alt_contact_phone_2' => '506-555-0204', 'mealsdb_client_type' => 'SDNB',
 ];
@@ -387,7 +387,7 @@ foreach ([
     ['shipping_zone_raw', 'Zone 3', 'zone', 'Zone 3'],
     ['billing_phone', '111-222-3333', 'phone', '111-222-3333'],
     ['shipping_phone', '111-222-4444', 'phone_secondary', '111-222-4444'],
-    ['payment_method', 'cash', 'payment_method', 'cash'],
+    ['mealsdb_payment_method', 'cash', 'payment_method', 'cash'],
     ['mealsdb_delivery_initials', 'XYZ', 'initials', 'XYZ'],
     ['mealsdb_alt_contact_name', 'Someone', 'alt_contact_name', 'Someone'],
     ['mealsdb_alt_contact_phone_1', '111-222-5555', 'alt_contact_phone_1', '111-222-5555'],
@@ -465,6 +465,17 @@ $ok(strpos($doc4, 'Profile') === false, 'doc 4 block prints nothing from the pro
 // The same order with nothing set prints the profile — the pre-K26 output.
 $slip = k26_priv('build_slips', [['order_id' => 901, 'wp_user_id' => 90, 'items' => [$meal], 'date_created_gmt' => '2026-12-02 03:00:00']], $clients900, true)[0];
 $d = $slip['driver'];
+// K26.1 precedence: the order's stamped _mealsdb_payment_method, then the
+// profile, and the WooCommerce gateway id ONLY when both are blank.
+$pm = static fn(array $order, array $client) => $Z::slip_fields($order + ['items' => [$meal]], $client + $profile, $FEE)['payment_method'];
+$eq('cash', $pm(['mealsdb_payment_method' => 'cash', 'payment_method' => 'cod'], ['payment_method' => 'cheque']), 'payment method: meta cash + gateway cod -> cash');
+$eq('cash', $pm(['payment_method' => 'cod'], ['payment_method' => 'cash']), 'payment method: no meta, profile cash, gateway cod -> cash');
+$eq('e-transfer', $pm(['payment_method' => 'cod'], ['payment_method' => 'e-transfer']), 'payment method: no meta, profile e-transfer, gateway cod -> e-transfer');
+$eq('cod', $pm(['payment_method' => 'cod'], ['payment_method' => '']), 'payment method: no meta, no profile value, gateway cod -> cod (pre-K26)');
+$eq('cod', $pm(['mealsdb_payment_method' => '  ', 'payment_method' => 'cod'], ['payment_method' => '  ']), 'payment method: whitespace meta and profile count as blank');
+$eq('', $pm([], ['payment_method' => '']), 'payment method: nothing anywhere -> blank');
+$eq($base, $Z::slip_fields(['items' => [$meal], 'payment_method' => 'cod'], $profile, $FEE), 'payment method: a gateway id alone never moves a field off the profile');
+
 $eq(['PRF', 'Zone 1', 'Pat Profile', '1 Profile St', 'Moncton', 'E1C 0P0', '506-555-0101', '506-555-0102', 'Alt Profile', '506-555-0103', 'Private'],
     [$slip['initials'], $slip['zone'], $d['client_name'], $d['street'], $d['city'], $d['postal'], $d['phone'], $d['phone_secondary'], $d['contact_name'], $d['contact_phone'], $d['client_type']],
     'an order with no order-sourced values prints the profile on the slip');
@@ -484,19 +495,25 @@ $collect = static function (array $order_extra, array $client_extra = []) use ($
 $fee_item  = static fn($t) => ['wc_product_id' => $FEE_ID, 'quantity' => 1, 'line_total' => $t];
 $cont_item = static fn($t) => ['wc_product_id' => $CONT_ID, 'quantity' => 1, 'line_total' => $t];
 
-// Private: the ORDER's payment method wins over the profile's, both ways.
-$eq(45.0, $collect(['payment_method' => 'cash']), 'Private: order says cash (profile cheque) -> total + profile fee');
-$eq(42.0, $collect(['payment_method' => 'cash', 'items' => [$meal, $fee_item('2.00')]]), 'Private: order cash + order fee line -> total + ORDER fee');
-$eq(5.0, $collect(['payment_method' => 'cheque'], ['payment_method' => 'cash']), 'Private: order says cheque (profile cash) -> the order wins, fee only');
-$eq(45.0, $collect([], ['payment_method' => 'cash']), 'Private: no order payment method -> the profile\'s (cash)');
-$eq(0.0, $collect(['payment_method' => 'cheque', 'items' => [$meal, $fee_item('0.00')]]), 'Private: a $0 fee line on a non-cash order -> nothing to collect');
+// Private (K26.1): the order's stamped MealsDB payment method, then the
+// profile; the WooCommerce gateway id never outranks either.
+$eq(45.0, $collect(['mealsdb_payment_method' => 'cash', 'payment_method' => 'cod']), 'Private: meta cash + gateway cod (profile cheque) -> total + profile fee');
+$eq(42.0, $collect(['mealsdb_payment_method' => 'cash', 'items' => [$meal, $fee_item('2.00')]]), 'Private: meta cash + order fee line -> total + ORDER fee');
+$eq(5.0, $collect(['mealsdb_payment_method' => 'cheque'], ['payment_method' => 'cash']), 'Private: meta cheque (profile cash) -> the order wins, fee only');
+$eq(45.0, $collect(['payment_method' => 'cod'], ['payment_method' => 'cash']), 'Private: no meta, profile cash, gateway cod -> cash: total + fee (the K26 regression)');
+$eq(45.0, $collect(['payment_method' => 'cheque'], ['payment_method' => 'cash']), 'Private: no meta, profile cash, gateway cheque -> still cash');
+$eq(5.0, $collect(['payment_method' => 'cod'], ['payment_method' => 'e-transfer']), 'Private: no meta, profile e-transfer, gateway cod -> fee only');
+$eq(5.0, $collect(['payment_method' => 'cod'], ['payment_method' => '']), 'Private: no meta, no profile value, gateway cod -> cod, fee only (pre-K26)');
+$eq(45.0, $collect(['payment_method' => 'cash'], ['payment_method' => '']), 'Private: no meta, no profile value, gateway cash -> the last resort still counts');
+$eq(45.0, $collect(['mealsdb_payment_method' => ' Cash ']), 'Private: a hand-typed " Cash " on the order takes the cash branch');
+$eq(0.0, $collect(['mealsdb_payment_method' => 'cheque', 'items' => [$meal, $fee_item('0.00')]]), 'Private: a $0 fee line on a non-cash order -> nothing to collect');
 // SDNB / Veteran by the ORDER's client type, on a Private profile.
 $eq(5.0, $collect(['mealsdb_client_type' => 'SDNB']), 'SDNB (order client type): no fee/contribution line -> profile fee, no contribution');
 $eq(23.5, $collect(['mealsdb_client_type' => 'SDNB', 'items' => [$meal, $fee_item('3.50'), $cont_item('20.00')]]), 'SDNB: order fee + order contribution');
 $eq(28.5, $collect(['mealsdb_client_type' => 'Veteran', 'items' => [$meal, $fee_item('3.50'), $cont_item('')]]), 'VAC: contribution line with no amount -> profile contribution');
 $eq(20.0, $collect(['mealsdb_client_type' => 'Veteran', 'items' => [$meal, $fee_item('0.00'), $cont_item('20.00')]]), 'VAC: $0 fee line + order contribution');
 // And the other way: a government profile, the order says Private.
-$eq(45.0, $collect(['mealsdb_client_type' => 'Private', 'payment_method' => 'cash'], ['client_type' => 'SDNB']), 'order client type Private on an SDNB profile -> the Private formula');
+$eq(45.0, $collect(['mealsdb_client_type' => 'Private', 'mealsdb_payment_method' => 'cash'], ['client_type' => 'SDNB']), 'order client type Private on an SDNB profile -> the Private formula');
 
 // ---------------------------------------------------------------------------
 // 9. The unslipped classifier
@@ -593,9 +610,9 @@ $eq([], MealsDB_Unslipped_Orders::find('2026-12-09'), 'panel: nothing unslipped 
 // ---------------------------------------------------------------------------
 // attach_slip_columns(): two batched queries, every key present, first meta wins
 // ---------------------------------------------------------------------------
-$seen = [];
-$GLOBALS['wpdb']->get_results_handler = static function ($query, $args) use (&$seen) {
-    $seen[] = $query;
+$seen = []; $seen_args = [];
+$GLOBALS['wpdb']->get_results_handler = static function ($query, $args) use (&$seen, &$seen_args) {
+    $seen[] = $query; $seen_args[] = is_array($args) ? $args : [];
     if (strpos($query, 'wc_order_addresses') !== false) {
         return [
             ['order_id' => 1, 'payment_method' => 'cod', 'shipping_first_name' => 'A', 'shipping_last_name' => 'B',
@@ -612,6 +629,7 @@ $GLOBALS['wpdb']->get_results_handler = static function ($query, $args) use (&$s
         ['order_id' => 1, 'meta_key' => '_mealsdb_delivery_initials', 'meta_value' => 'FIRST'],
         ['order_id' => 1, 'meta_key' => '_mealsdb_delivery_initials', 'meta_value' => 'DUPLICATE'],
         ['order_id' => 1, 'meta_key' => '_mealsdb_client_type', 'meta_value' => 'SDNB'],
+        ['order_id' => 1, 'meta_key' => '_mealsdb_payment_method', 'meta_value' => 'cash'],
     ];
 };
 $real = new MealsDB_WC_Order_Query($GLOBALS['wpdb']);
@@ -624,6 +642,10 @@ $eq(['kept', 'Zone 6', 'cod', 'A', '444', 'FIRST', 'SDNB', ''],
     [$rows[0]['x'], $rows[0]['shipping_zone_raw'], $rows[0]['payment_method'], $rows[0]['shipping_first_name'], $rows[0]['billing_phone'],
      $rows[0]['mealsdb_delivery_initials'], $rows[0]['mealsdb_client_type'], $rows[0]['mealsdb_alt_contact_name']],
     'attach_slip_columns: columns attached, the first meta row wins, absent meta is blank');
+$eq(['cod', 'cash', ''], [$rows[0]['payment_method'], $rows[0]['mealsdb_payment_method'], $rows[1]['mealsdb_payment_method']],
+    'attach_slip_columns: the gateway id and the stamped payment method are separate row keys (K26.1)');
+$ok(strpos($seen[1], '_mealsdb_payment_method') !== false || strpos(json_encode($seen_args[1] ?? []), '_mealsdb_payment_method') !== false,
+    'attach_slip_columns: _mealsdb_payment_method is read in the existing batched meta query');
 foreach ([1, 2] as $i) {
     $eq(['', '', '', ''], [$rows[$i]['shipping_zone_raw'], $rows[$i]['payment_method'], $rows[$i]['billing_phone'], $rows[$i]['mealsdb_client_type']],
         'attach_slip_columns: an order with no address rows / no row at all gets blank strings, never null');

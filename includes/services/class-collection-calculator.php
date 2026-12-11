@@ -29,7 +29,10 @@ class MealsDB_Collection_Calculator {
     public static function for_private(float $total, float $delivery_fee, string $payment_method): array {
         $delivery_fee = max(0.0, $delivery_fee);
 
-        if ($payment_method === 'cash') {
+        // K26.1: case-insensitive and trimmed. The value can now be typed by
+        // hand on the order ("Cash", " cash "); an exact match would silently
+        // drop such an order to "collect the delivery fee only".
+        if (strtolower(trim($payment_method)) === 'cash') {
             return [
                 // Sum in integer cents so two 2-dp floats can't render as
                 // 25.700000000000003 if a display path drops number_format().

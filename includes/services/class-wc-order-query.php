@@ -75,14 +75,15 @@ class MealsDB_WC_Order_Query {
      *   shipping_first_name, shipping_last_name, shipping_address_1,
      *   shipping_zone_raw (shipping address_2), shipping_city,
      *   shipping_postcode, shipping_phone, billing_first_name,
-     *   billing_last_name, billing_phone, payment_method, and the five
+     *   billing_last_name, billing_phone, payment_method (the WooCommerce
+     *   GATEWAY id — a last resort only, see K26.1), and the
      *   MealsDB_Order_Zone::ORDER_META values under their row keys.
      *
      * Batched: TWO queries for the whole set, never one per order.
      *   1. wc_orders LEFT JOIN wc_order_addresses twice (shipping, billing).
      *      (address_type, order_id) is UNIQUE in HPOS, so these joins cannot
      *      multiply rows.
-     *   2. One IN() read of wc_orders_meta for the five keys. This is NOT a
+     *   2. One IN() read of wc_orders_meta for the ORDER_META keys. This is NOT a
      *      JOIN on purpose: (order_id, meta_key) is not unique, and a stray
      *      duplicate meta row would multiply the order — the same reason the
      *      selects below use a correlated subquery. First row (lowest id) wins.

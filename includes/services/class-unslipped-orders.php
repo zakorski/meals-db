@@ -233,7 +233,7 @@ class MealsDB_Unslipped_Orders {
         $placeholders = implode(',', array_fill(0, count($wp_user_ids), '%d'));
         $rows = $wpdb->get_results($wpdb->prepare(
             "SELECT client_id, wp_user_id, active, first_name, last_name,
-                    delivery_area_name, delivery_day, delivery_initials, client_type,
+                    delivery_area_name, delivery_day, delivery_initials, client_type, payment_method,
                     alternate_contact_name, alternate_contact_phone_1, alternate_contact_phone_2
              FROM `{$table}`
              WHERE active = 1 AND wp_user_id IN ({$placeholders})

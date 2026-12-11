@@ -106,31 +106,31 @@ $profile = [
     'client_id' => 7, 'wp_user_id' => 70, 'first_name' => 'Pat', 'last_name' => 'Profile',
     'street_name' => '1 Main St', 'city' => 'Moncton', 'province' => 'NB', 'postal_code' => 'E1C 1A1',
     'delivery_area_name' => 'Zone 1', 'client_phone_1' => '506-555-0101',
-    'delivery_initials' => 'PRF', 'client_type' => 'SDNB', 'alternate_contact_name' => 'Alt Profile',
+    'delivery_initials' => 'PRF', 'client_type' => 'SDNB', 'payment_method' => 'cash', 'alternate_contact_name' => 'Alt Profile',
     'alternate_contact_phone_1' => '506-555-0103', 'alternate_contact_phone_2' => '506-555-0104',
 ];
 $all_five = [
     '_mealsdb_delivery_initials' => 'PRF', '_mealsdb_alt_contact_name' => 'Alt Profile',
     '_mealsdb_alt_contact_phone_1' => '506-555-0103', '_mealsdb_alt_contact_phone_2' => '506-555-0104',
-    '_mealsdb_client_type' => 'SDNB',
+    '_mealsdb_client_type' => 'SDNB', '_mealsdb_payment_method' => 'cash',
 ];
 
 // ===========================================================================
 // stamp_order()
 // ===========================================================================
 $o = new WC_Order(1);
-eq(MealsDB_Order_Zone::stamp_order($o, $profile), array_keys($all_five), 'stamp_order: reports the five keys written');
-eq($k26($o), $all_five, 'stamp_order: all five keys from the profile');
+eq(MealsDB_Order_Zone::stamp_order($o, $profile), array_keys($all_five), 'stamp_order: reports every key written');
+eq($k26($o), $all_five, 'stamp_order: every key from the profile, incl. _mealsdb_payment_method (K26.1)');
 
 $o = new WC_Order(2);
-MealsDB_Order_Zone::stamp_order($o, ['alternate_contact_name' => '  ', 'alternate_contact_phone_2' => '', 'alternate_contact_phone_1' => null] + $profile);
-eq($k26($o), ['_mealsdb_delivery_initials' => 'PRF', '_mealsdb_client_type' => 'SDNB'], 'stamp_order: blank / whitespace / null profile values are not written');
+MealsDB_Order_Zone::stamp_order($o, ['alternate_contact_name' => '  ', 'alternate_contact_phone_2' => '', 'alternate_contact_phone_1' => null, 'payment_method' => ' '] + $profile);
+eq($k26($o), ['_mealsdb_delivery_initials' => 'PRF', '_mealsdb_client_type' => 'SDNB'], 'stamp_order: blank / whitespace / null profile values are not written (a blank payment method stamps nothing)');
 
 $o = new WC_Order(3);
-$o->meta = ['_mealsdb_delivery_initials' => 'KEEP', '_mealsdb_client_type' => 'Private'];
+$o->meta = ['_mealsdb_delivery_initials' => 'KEEP', '_mealsdb_client_type' => 'Private', '_mealsdb_payment_method' => 'e-transfer'];
 eq(MealsDB_Order_Zone::stamp_order($o, $profile),
     ['_mealsdb_alt_contact_name', '_mealsdb_alt_contact_phone_1', '_mealsdb_alt_contact_phone_2'], 'stamp_order: only the absent keys are written');
-eq([$o->meta['_mealsdb_delivery_initials'], $o->meta['_mealsdb_client_type']], ['KEEP', 'Private'], 'stamp_order: existing meta is never overwritten');
+eq([$o->meta['_mealsdb_delivery_initials'], $o->meta['_mealsdb_client_type'], $o->meta['_mealsdb_payment_method']], ['KEEP', 'Private', 'e-transfer'], 'stamp_order: existing meta is never overwritten');
 eq(MealsDB_Order_Zone::stamp_order($o, $profile), [], 'stamp_order: a second call writes nothing');
 eq(MealsDB_Order_Zone::stamp_order(null, $profile), [], 'stamp_order: no order object -> nothing, no error');
 eq(MealsDB_Order_Zone::stamp_order(new WC_Order(4), []), [], 'stamp_order: empty profile -> nothing');
@@ -165,10 +165,10 @@ eq($source->meta['_mealsdb_delivery_initials'], 'ONE-OFF', 'Quick Order clone: t
 
 // Completing a reopened draft: the same order, its existing values kept.
 $draft = new WC_Order(6000);
-$draft->meta = ['_mealsdb_delivery_initials' => 'DRAFT'];
+$draft->meta = ['_mealsdb_delivery_initials' => 'DRAFT', '_mealsdb_payment_method' => 'cheque'];
 $done = $invoke($draft);
 eq($done === $draft, true, 'Quick Order reopened draft: the same order');
-eq($k26($done), ['_mealsdb_delivery_initials' => 'DRAFT'] + $all_five, 'Quick Order reopened draft: existing value kept, absent keys stamped');
+eq($k26($done), ['_mealsdb_delivery_initials' => 'DRAFT', '_mealsdb_payment_method' => 'cheque'] + $all_five, 'Quick Order reopened draft: existing value kept, absent keys stamped');
 
 // No client record -> nothing to stamp from, and no error.
 $create2 = $create->invokeArgs(null, [$items, null, 70, 0, &$dropped, null]);
@@ -192,7 +192,8 @@ $changes = $F::apply_edits($o, [
 eq(array_keys($changes), ['_mealsdb_delivery_initials', '_mealsdb_alt_contact_phone_1', '_mealsdb_client_type'], 'edit: only the changed keys are reported');
 eq($o->meta, [
     '_mealsdb_delivery_initials' => 'XYZ', '_mealsdb_alt_contact_name' => 'Alt Profile',
-    '_mealsdb_alt_contact_phone_2' => '506-555-0104', '_mealsdb_client_type' => 'Veteran', '_delivery_date' => '2026-12-09',
+    '_mealsdb_alt_contact_phone_2' => '506-555-0104', '_mealsdb_client_type' => 'Veteran', '_mealsdb_payment_method' => 'cash',
+    '_delivery_date' => '2026-12-09',
 ], 'edit: changed keys written, cleared key deleted (reverts to the profile), absent and foreign keys untouched');
 eq($o->saves, 1, 'edit: one save');
 eq(MealsDB_Logger::$audit, [
@@ -207,6 +208,28 @@ eq([$o->saves, MealsDB_Logger::$audit], [1, []], 'edit: nothing changed -> no sa
 
 eq($F::apply_edits($o, ['_mealsdb_client_type' => 'Extra Mural']), [], 'edit: a client type outside the ENUM is refused');
 eq($o->meta['_mealsdb_client_type'], 'Veteran', 'edit: the stored client type survives a bad value');
+
+// K26.1: the payment method is edited through the same path.
+MealsDB_Logger::$audit = [];
+$o = new WC_Order(8003);
+$o->meta = ['_mealsdb_payment_method' => 'cash'];
+eq($F::apply_edits($o, ['_mealsdb_payment_method' => 'e-transfer']), ['_mealsdb_payment_method' => ['old' => 'cash', 'new' => 'e-transfer']], 'edit payment method: the change is reported');
+eq([$o->meta, $o->saves], [['_mealsdb_payment_method' => 'e-transfer'], 1], 'edit payment method: meta written, one save');
+eq(MealsDB_Logger::$audit, [['order_slip_field_override', 8003, '_mealsdb_payment_method', 'cash', 'e-transfer']], 'edit payment method: exactly one audit row');
+MealsDB_Logger::$audit = [];
+$F::apply_edits($o, ['_mealsdb_payment_method' => '']);
+eq([$o->meta, MealsDB_Logger::$audit], [[], [['order_slip_field_override', 8003, '_mealsdb_payment_method', 'e-transfer', null]]], 'edit payment method: clearing deletes the meta (back to the profile) with one audit row');
+
+// The datalist suggestions: a read of meals_clients, never a write.
+class SuggestWpdb extends wpdb {
+    public string $sql = '';
+    public function get_col($q) { $this->sql = $q; return ['cash', ' cheque ', 'cash', '', null, 'e-transfer']; }
+}
+$real_wpdb = $GLOBALS['wpdb'];
+$GLOBALS['wpdb'] = $sw = new SuggestWpdb();
+eq($F::payment_method_suggestions(), ['cash', 'cheque', 'e-transfer'], 'payment-method suggestions: distinct, trimmed, non-blank');
+eq([stripos($sw->sql, 'SELECT DISTINCT') !== false, stripos($sw->sql, 'meals_clients') !== false, $sw->writes], [true, true, 0], 'payment-method suggestions: one DISTINCT read of meals_clients, no write');
+$GLOBALS['wpdb'] = $real_wpdb;
 
 // Setting a key the order never had (a pre-K26 order): old is null.
 MealsDB_Logger::$audit = [];

@@ -431,9 +431,10 @@ class MealsDB_Slip_PDF_Generator {
         $subtotal       = 0.0;
         $tax            = 0.0;
         $total          = 0.0;
-        // K26: the ORDER's payment method wins, then the client's (slip_fields
-        // applies that precedence — the reverse of pre-K26). The WC object is
-        // only the last resort for a row that carried neither.
+        // K26.1: slip_fields() resolves the order's stamped
+        // _mealsdb_payment_method, then the client's, then the WC gateway id
+        // from the order row. The WC object below is the same last resort for
+        // a row that carried no gateway column (a pre-K26 caller / fixture).
         $payment_method = (string) ($fields['payment_method'] ?? '');
         if ($wc_order instanceof WC_Order) {
             $subtotal       = (float) $wc_order->get_subtotal();

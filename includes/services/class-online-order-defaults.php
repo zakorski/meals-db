@@ -19,7 +19,7 @@
  * WHAT THE HANDLER DOES, once per order however many times it fires:
  *   - stamps _mealsdb_wallclock_created = gmdate() if absent (the entry time
  *     Quick Order orders already carry; date_created is not touched);
- *   - stamps the five MealsDB-only slip fields from the client profile when
+ *   - stamps the MealsDB-only slip fields (MealsDB_Order_Zone::ORDER_META) from the client profile when
  *     absent (K26: the order is filled from the profile at creation);
  *   - writes _delivery_date when it is blank and a delivery day resolves —
  *     never over an existing value. The day is the order's EFFECTIVE day
@@ -163,7 +163,7 @@ final class MealsDB_Online_Order_Defaults {
             $dirty = true;
         }
 
-        // K26 ITEM 3: fill the order from the profile. The five MealsDB-only
+        // K26 ITEM 3: fill the order from the profile. The MealsDB-only
         // slip fields are stamped when absent — whether or not a delivery date
         // is set below — so the slip reads them from the order. Never
         // overwrites; blank profile values are not written.
@@ -244,7 +244,7 @@ final class MealsDB_Online_Order_Defaults {
         global $wpdb;
         $table = str_replace('`', '``', MealsDB_DB::get_table_name(MealsDB_Tables::CLIENTS));
         $row   = $wpdb->get_row($wpdb->prepare(
-            "SELECT delivery_day, delivery_area_name, delivery_initials, client_type,
+            "SELECT delivery_day, delivery_area_name, delivery_initials, client_type, payment_method,
                     alternate_contact_name, alternate_contact_phone_1, alternate_contact_phone_2
              FROM `{$table}` WHERE client_id = %d LIMIT 1",
             $client_id

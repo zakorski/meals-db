@@ -4,9 +4,10 @@
  * WooCommerce order-edit screen (directive K26 ITEM 3).
  *
  * Slips read the ORDER. The order's native name, address and phones are
- * edited in WooCommerce's own address boxes; the five MealsDB-only fields a
+ * edited in WooCommerce's own address boxes; the MealsDB-only fields a
  * slip also prints (delivery initials, alternate contact name + two phones,
- * client type — MealsDB_Order_Zone::ORDER_META) had nowhere to be changed for
+ * client type, and since K26.1 the payment method —
+ * MealsDB_Order_Zone::ORDER_META) had nowhere to be changed for
  * a single order. This box shows and edits them.
  *
  * A change here is a SHORT-TERM change: it is written to this order's meta
@@ -51,6 +52,7 @@ class MealsDB_Order_Slip_Fields {
             '_mealsdb_alt_contact_phone_1' => __('Alternate contact phone 1', 'meals-db'),
             '_mealsdb_alt_contact_phone_2' => __('Alternate contact phone 2', 'meals-db'),
             '_mealsdb_client_type'         => __('Client type', 'meals-db'),
+            '_mealsdb_payment_method'      => __('Payment method', 'meals-db'),
         ];
     }
 
@@ -68,6 +70,7 @@ class MealsDB_Order_Slip_Fields {
 
         $client = MealsDB_Unslipped_Orders::active_client_for_user((int) $wc_order->get_customer_id());
         $labels = self::labels();
+        $payment_methods = self::payment_method_suggestions();
         ?>
         <div class="form-field form-field-wide mealsdb-delivery-details">
             <h4 style="margin:12px 0 4px;"><?php esc_html_e('Delivery details (Meals DB)', 'meals-db'); ?></h4>
@@ -99,12 +102,55 @@ class MealsDB_Order_Slip_Fields {
                                name="<?php echo esc_attr($name); ?>"
                                id="<?php echo esc_attr($id); ?>"
                                value="<?php echo esc_attr($value); ?>"
+                               <?php if ($meta_key === '_mealsdb_payment_method' && $payment_methods !== []) : ?>list="mealsdb_payment_method_options"<?php endif; ?>
                                placeholder="<?php echo esc_attr($profile); ?>" />
+                        <?php if ($meta_key === '_mealsdb_payment_method' && $payment_methods !== []) : ?>
+                            <datalist id="mealsdb_payment_method_options">
+                                <?php foreach ($payment_methods as $method) : ?>
+                                    <option value="<?php echo esc_attr($method); ?>"></option>
+                                <?php endforeach; ?>
+                            </datalist>
+                        <?php endif; ?>
                     <?php endif; ?>
                 </p>
             <?php endforeach; ?>
         </div>
         <?php
+    }
+
+    /**
+     * The distinct non-blank payment_method values currently on client
+     * profiles, for the payment-method input's <datalist> (K26.1). The field
+     * is free text on the profile, so the suggestions are whatever is in use
+     * — not a fixed list. Suggestions only: a failed read returns [] and the
+     * input still works.
+     *
+     * @return string[]
+     */
+    public static function payment_method_suggestions(): array {
+        global $wpdb;
+        if (!is_object($wpdb)) {
+            return [];
+        }
+        try {
+            $table = str_replace('`', '``', MealsDB_DB::get_table_name(MealsDB_Tables::CLIENTS));
+            $rows  = $wpdb->get_col(
+                "SELECT DISTINCT TRIM(payment_method) FROM `{$table}`
+                 WHERE payment_method IS NOT NULL AND TRIM(payment_method) <> ''
+                 ORDER BY 1 ASC"
+            );
+        } catch (\Throwable $e) {
+            MealsDB_Logger::error('[MealsDB Order Slip Fields] payment-method suggestions failed: ' . $e->getMessage());
+            return [];
+        }
+        $out = [];
+        foreach ((array) $rows as $value) {
+            $value = trim((string) $value);
+            if ($value !== '') {
+                $out[$value] = $value;
+            }
+        }
+        return array_values($out);
     }
 
     /**

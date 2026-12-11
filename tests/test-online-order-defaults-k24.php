@@ -123,7 +123,13 @@ class wpdb {
                 return ['client_id' => $c['client_id']];
             }
             if (strpos($q, 'client_id = %d') !== false && (int) $c['client_id'] === (int) $a[0]) {
-                // The whole row: K26 also reads the profile values it stamps.
+                // Only the columns the query SELECTs, like a real database:
+                // a profile column the handler forgets to select (K26.1's
+                // payment_method) must show up as a missing stamp here.
+                if (preg_match('/SELECT\s+(.*?)\s+FROM/is', $q, $m) && trim($m[1]) !== '*') {
+                    $cols = array_map('trim', explode(',', $m[1]));
+                    return array_intersect_key($c, array_flip($cols));
+                }
                 return $c;
             }
         }
@@ -349,12 +355,13 @@ chk(!$threw, 'ledger failure: no exception reaches checkout');
 // the order is in the client's own zone).
 $db->clients[] = [
     'client_id' => 50, 'wp_user_id' => 500, 'active' => 1, 'delivery_day' => 'Wednesday', 'delivery_area_name' => 'Zone 1',
-    'delivery_initials' => 'ABC', 'client_type' => 'SDNB', 'alternate_contact_name' => 'Pat Doe',
+    'delivery_initials' => 'ABC', 'client_type' => 'SDNB', 'payment_method' => 'cash', 'alternate_contact_name' => 'Pat Doe',
     'alternate_contact_phone_1' => '506-555-0001', 'alternate_contact_phone_2' => '',
 ];
 $k26_stamps = [
     '_mealsdb_delivery_initials' => 'ABC', '_mealsdb_alt_contact_name' => 'Pat Doe',
     '_mealsdb_alt_contact_phone_1' => '506-555-0001', '_mealsdb_client_type' => 'SDNB',
+    '_mealsdb_payment_method' => 'cash', // K26.1: the profile's, never the gateway id
 ];
 $k26_meta = static fn(WC_Order $o) => array_intersect_key($o->meta, MealsDB_Order_Zone::ORDER_META);
 
@@ -395,9 +402,9 @@ eq($k26_meta($ord), $k26_stamps, 'K26: stamped even when no date could be set');
 // still stamped.
 reset_all();
 $ord = new WC_Order(805, 'store-api', 500, '2026-12-07 15:00:00',
-    ['_delivery_date' => '2026-12-20', '_mealsdb_delivery_initials' => 'ZZZ']);
+    ['_delivery_date' => '2026-12-20', '_mealsdb_delivery_initials' => 'ZZZ', '_mealsdb_payment_method' => 'e-transfer']);
 eq($O::handle($ord, $O::HOOK_STORE_API)['status'], 'skipped_has_date', 'K26: existing date still skipped');
-eq($k26_meta($ord), ['_mealsdb_delivery_initials' => 'ZZZ'] + $k26_stamps, 'K26: existing initials kept, the rest stamped');
+eq($k26_meta($ord), ['_mealsdb_delivery_initials' => 'ZZZ', '_mealsdb_payment_method' => 'e-transfer'] + $k26_stamps, 'K26: existing initials and payment method kept, the rest stamped');
 eq($ord->saves, 1, 'K26: stamps saved once');
 // A re-fire in a later request writes nothing more.
 reset_all();

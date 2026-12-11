@@ -78,6 +78,17 @@ $gov_no_contrib = MealsDB_Collection_Calculator::for_government(10.00, 0.00, tru
 assert_equal(10.00, $gov_no_contrib['collect'], 'gov first with 0 contribution: fee only');
 assert_equal(0.00, $gov_no_contrib['contribution_due'], 'gov first with 0 contribution: contribution_due=0');
 
+// K26.1: the payment method is now editable by hand on the order, so the
+// cash test is case-insensitive and trimmed. A gateway id is still not cash.
+foreach (['Cash', ' cash ', 'CASH', "cash\n"] as $typed) {
+    $r = MealsDB_Collection_Calculator::for_private(40.00, 5.00, $typed);
+    assert_equal(45.00, $r['collect'], 'for_private: ' . json_encode($typed) . ' takes the cash branch');
+}
+foreach (['cod', 'cheque', 'e-transfer', 'cashier', ''] as $not_cash) {
+    $r = MealsDB_Collection_Calculator::for_private(40.00, 5.00, $not_cash);
+    assert_equal(5.00, $r['collect'], 'for_private: ' . json_encode($not_cash) . ' is not cash -> fee only');
+}
+
 if (!empty($failures)) {
     fwrite(STDERR, "\n" . implode("\n", $failures) . "\n\n");
     fwrite(STDERR, sprintf("%d passed, %d failed\n", $passed, count($failures)));

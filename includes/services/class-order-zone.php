@@ -39,8 +39,15 @@ class MealsDB_Order_Zone {
      *
      * The order-row key is what MealsDB_WC_Order_Query::attach_slip_columns()
      * puts on each order row. Native WooCommerce fields (name, address,
-     * phones, payment method) are not listed — the creating path writes those
-     * to the order's own columns.
+     * phones) are not listed — the creating path writes those to the order's
+     * own columns.
+     *
+     * Payment method IS listed (directive K26.1). WooCommerce's own
+     * payment_method column holds a GATEWAY id ('cod', 'cheque', or blank),
+     * not how the client pays; K26 preferred it and a cash client's order
+     * carrying 'cod' was told to collect the delivery fee only. How the
+     * client pays is meals_clients.payment_method ('cash', 'e-transfer', …),
+     * so it is stamped and edited per order like the initials.
      */
     public const ORDER_META = [
         '_mealsdb_delivery_initials'   => ['mealsdb_delivery_initials',   'delivery_initials'],
@@ -48,6 +55,7 @@ class MealsDB_Order_Zone {
         '_mealsdb_alt_contact_phone_1' => ['mealsdb_alt_contact_phone_1', 'alternate_contact_phone_1'],
         '_mealsdb_alt_contact_phone_2' => ['mealsdb_alt_contact_phone_2', 'alternate_contact_phone_2'],
         '_mealsdb_client_type'         => ['mealsdb_client_type',         'client_type'],
+        '_mealsdb_payment_method'      => ['mealsdb_payment_method',      'payment_method'],
     ];
 
     /** meals_clients.client_type ENUM values (MealsDB_Schema). */
@@ -146,7 +154,8 @@ class MealsDB_Order_Zone {
      * | client_name        | shipping first + last                   | billing first + last, then client |
      * | phone              | billing phone                           | client_phone_1                   |
      * | phone_secondary    | shipping phone                          | client_phone_2                   |
-     * | payment_method     | order payment method                    | client payment_method            |
+     * | payment_method     | meta _mealsdb_payment_method            | client payment_method, then the  |
+     * |                    |                                         | WC gateway id as the last resort |
      * | delivery_fee       | the order's delivery-fee line total     | client delivery_fee, ONLY when   |
      * |                    |                                         | the order has no such line       |
      * | client_contribution| the order's contribution line total     | client client_contribution, only |
@@ -222,6 +231,17 @@ class MealsDB_Order_Zone {
             ? $contrib_line['amount']
             : (float) ($client['client_contribution'] ?? 0);
 
+        // Payment method (K26.1): the order's stamped MealsDB value, then the
+        // profile, and only when BOTH are blank the WooCommerce gateway id —
+        // the pre-K26 last resort for a client with no profile value. The
+        // gateway must never outrank either: it is 'cod' / 'cheque' / blank,
+        // and MealsDB_Collection_Calculator::for_private() collects the order
+        // total only for 'cash'.
+        $payment_method = $pick(
+            $pick($o('mealsdb_payment_method'), trim($c('payment_method'))),
+            $o('payment_method')
+        );
+
         return [
             'zone'                      => self::effective_zone($order_row['shipping_zone_raw'] ?? null, $client),
             'street'                    => $street,
@@ -230,7 +250,7 @@ class MealsDB_Order_Zone {
             'client_name'               => $name,
             'phone'                     => $pick($o('billing_phone'), $c('client_phone_1')),
             'phone_secondary'           => $pick($o('shipping_phone'), $c('client_phone_2')),
-            'payment_method'            => $pick($o('payment_method'), $c('payment_method')),
+            'payment_method'            => $payment_method,
             'delivery_fee'              => $delivery_fee,
             'client_contribution'       => $contribution,
             'contribution_line_present' => $contrib_line['present'],
