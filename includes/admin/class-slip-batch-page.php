@@ -123,7 +123,7 @@ class MealsDB_Slip_Batch_Page {
      * Warn about orders that will land on NO slip — a live order for an
      * active client whose zone has no delivery day, whose delivery date
      * cannot be worked out, or whose date is on a day its zone does not
-     * deliver. Before K26 these were silent (orders 31570 / 31369). Hidden
+     * deliver, or a live order from a customer with no client record. Before K26 these were silent (orders 31570 / 31369). Hidden
      * when there are none. The list comes from MealsDB_Unslipped_Orders::find()
      * in a fixed number of queries; the order link is built from the id so
      * the panel adds no per-order lookup.
@@ -137,7 +137,7 @@ class MealsDB_Slip_Batch_Page {
         echo '<div class="notice notice-error inline" id="mealsdb-unslipped-orders" style="margin:12px 0;padding:8px 12px;">';
         echo '<h2 style="margin:4px 0;">' . esc_html__('Orders not on any slip', 'meals-db') . '</h2>';
         echo '<p class="description">'
-            . esc_html__('These orders will not print on any zone batch. Open the order and correct its zone (shipping address line 2) or its delivery date.', 'meals-db')
+            . esc_html__('These orders will not print on any zone batch. Open the order and correct its zone (shipping address line 2) or its delivery date. A customer with no Meals DB client record needs a client added first.', 'meals-db')
             . '</p>';
         echo '<table class="widefat striped" style="max-width:960px;"><thead><tr>'
             . '<th>' . esc_html__('Order', 'meals-db') . '</th>'

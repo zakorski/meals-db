@@ -555,7 +555,9 @@ $GLOBALS['wpdb']->get_results_handler = static function ($query, $args) {
     if (count($args) === 1 && is_array($args[0])) { $args = $args[0]; }
     if (strpos($query, 'meals_clients') !== false) {
         $uids = array_map('intval', $args);
-        return array_values(array_filter($GLOBALS['K26']['clients'], static fn($c) => (int) $c['active'] === 1 && in_array((int) $c['wp_user_id'], $uids, true)));
+        // "Any record" lookup (active or not) vs the active-client loader.
+        $any = strpos($query, 'DISTINCT wp_user_id') !== false;
+        return array_values(array_filter($GLOBALS['K26']['clients'], static fn($c) => ($any || (int) $c['active'] === 1) && in_array((int) $c['wp_user_id'], $uids, true)));
     }
     K26PanelQuery::$calls++;
     if (strpos($query, 'wc_order_addresses') !== false) {            // attach_slip_columns: addresses
@@ -592,12 +594,15 @@ K26PanelQuery::$orders = [
     ['order_id' => 706, 'uid' => 13, 'created' => '2026-11-20', 'zone' => 'Zone 9'],                               // (a) undated but 19 days old
     ['order_id' => 707, 'uid' => 16, 'created' => '2026-12-01', 'zone' => 'Zone 9'],                               // inactive client
     ['order_id' => 708, 'uid' => 13, 'created' => '2026-12-01', 'zone' => 'Zone 9', 'pid' => $FEE_ID],             // nothing deliverable
-    ['order_id' => 709, 'uid' => 99, 'created' => '2026-12-01', 'zone' => 'Zone 9'],                               // no client
+    ['order_id' => 709, 'uid' => 99, 'created' => '2026-12-01', 'zone' => 'Zone 9', 'ship_first' => 'Newcomer'],   // NO client record: listed
     ['order_id' => 710, 'uid' => 13, 'created' => '2026-12-01', 'zone' => '', 'override' => '2026-12-04'],          // (c) Friday, inside the window (5 days ago)
 ];
 K26PanelQuery::$calls = 0;
 $panel = MealsDB_Unslipped_Orders::find('2026-12-09');
-$eq([710, 702, 701], array_column($panel, 'order_id'), 'panel: the unslipped orders in the window — dated first (soonest first), undated last');
+$eq([710, 702, 701, 709], array_column($panel, 'order_id'), 'panel: the unslipped orders in the window — dated first (soonest first), undated last');
+$eq(['Newcomer', 'Zone 9', '', 'The customer has no Meals DB client record'],
+    [$panel[3]['client_name'], $panel[3]['zone'], $panel[3]['delivery_date'], $panel[3]['reason']],
+    'panel row: a customer with no client record is listed, named from the order (707, an INACTIVE record, is still not)');
 $eq([
     'order_id' => 702, 'client_name' => 'Prof13 Client', 'zone' => 'Zone 1', 'delivery_date' => '2026-12-11',
     'reason' => 'Delivery date is a Friday; Zone 1 delivers Wednesday',
@@ -606,6 +611,62 @@ $eq(['', 'Zone 9', 'Zone 9 has no delivery day'], [$panel[2]['delivery_date'], $
 $eq(4, K26PanelQuery::$calls, 'panel: a fixed four order queries for ten candidates (candidates, items, addresses, meta) — not one per order');
 K26PanelQuery::$orders = [K26PanelQuery::$orders[2], K26PanelQuery::$orders[3]];
 $eq([], MealsDB_Unslipped_Orders::find('2026-12-09'), 'panel: nothing unslipped -> empty (the panel is hidden)');
+
+// --- the 31980 shape: a new checkout customer with no MealsDB client --------
+// The customer registered at checkout on Sat Dec 12; no zone on the order, no
+// _delivery_date (the K24 online default had no active client to work from).
+// No client record -> on no Zone 5 slip, and before this fix the panel
+// skipped it too. Fixture ids and names are made up.
+$GLOBALS['_pdf_slip_options']['mealsdb_zone_delivery_schedule']['Zone 5'] = ['day' => 'Friday', 'label' => 'Friday'];
+K26PanelQuery::$orders = [
+    ['order_id' => 801, 'uid' => 50, 'created' => '2026-12-12', 'zone' => '', 'ship_first' => 'Nina'],
+    ['order_id' => 802, 'uid' => 51,   'created' => '2026-12-12', 'zone' => 'Zone 5'],                     // no record, zone on the order
+    ['order_id' => 803, 'uid' => 52,   'created' => '2026-12-12', 'zone' => '', 'pid' => $FEE_ID],          // no record, nothing deliverable
+    ['order_id' => 804, 'uid' => 16, 'created' => '2026-12-12', 'zone' => ''],                             // inactive record
+];
+$panel = MealsDB_Unslipped_Orders::find('2026-12-14');
+$eq([802, 801], array_column($panel, 'order_id'), 'panel (31980 shape): both no-record delivery orders listed; fee-only and inactive-record orders are not');
+$eq(['Nina', '', '', 'The customer has no Meals DB client record'],
+    [$panel[1]['client_name'], $panel[1]['zone'], $panel[1]['delivery_date'], $panel[1]['reason']],
+    'panel (31980 shape): listed with no zone and no date, and says why');
+$eq(['Zone 5', '2026-12-18'], [$panel[0]['zone'], $panel[0]['delivery_date']],
+    'panel: a no-record order WITH a zone on it shows the zone and its computed date (Fri Dec 18)');
+$eq([], array_column(MealsDB_Unslipped_Orders::find('2026-12-30'), 'order_id'),
+    'panel (31980 shape): an undated no-record order drops off after UNDATED_DAYS, like any undated order');
+
+// Pure classifier.
+$eq('The customer has no Meals DB client record', $Z::no_client_reason($ord(), $excl, $nd), 'no_client_reason: a live delivery order');
+$eq(null, $Z::no_client_reason($ord(['status' => 'wc-cancelled']), $excl, $nd), 'no_client_reason: excluded status');
+$eq(null, $Z::no_client_reason($ord(['items' => [$fee_item('5.00')]]), $excl, $nd), 'no_client_reason: nothing deliverable');
+$eq(null, $Z::no_client_reason($ord(['items' => []]), $excl, $nd), 'no_client_reason: no items');
+
+// The order-edit notice (reason_for_order) for the same order.
+$k26_wc_order = static function (int $uid, string $status = 'processing', int $pid = 1001) {
+    return new class($uid, $status, $pid) {
+        public function __construct(private int $uid, private string $status, private int $pid) {}
+        public function get_id(): int { return 801; }
+        public function get_customer_id(): int { return $this->uid; }
+        public function get_status(): string { return $this->status; }
+        public function get_shipping_address_2(): string { return ''; }
+        public function get_meta($k, $s = true) { return ''; }
+        public function get_date_created() { return null; }
+        public function get_items(): array {
+            $pid = $this->pid;
+            return [new class($pid) {
+                public function __construct(private int $pid) {}
+                public function get_product_id(): int { return $this->pid; }
+                public function get_quantity(): int { return 1; }
+                public function get_total(): string { return '10'; }
+            }];
+        }
+    };
+};
+$eq('The customer has no Meals DB client record', MealsDB_Unslipped_Orders::reason_for_order($k26_wc_order(50), null),
+    'order-edit notice: the 31980 shape shows the no-record reason');
+$eq(null, MealsDB_Unslipped_Orders::reason_for_order($k26_wc_order(16), null), 'order-edit notice: inactive record -> no notice (unchanged)');
+$eq(null, MealsDB_Unslipped_Orders::reason_for_order($k26_wc_order(0), null), 'order-edit notice: no customer -> no notice');
+$eq(null, MealsDB_Unslipped_Orders::reason_for_order($k26_wc_order(50, 'cancelled'), null), 'order-edit notice: cancelled -> no notice');
+$eq(null, MealsDB_Unslipped_Orders::reason_for_order($k26_wc_order(50, 'processing', $FEE_ID), null), 'order-edit notice: fee-only -> no notice');
 
 // ---------------------------------------------------------------------------
 // attach_slip_columns(): two batched queries, every key present, first meta wins
