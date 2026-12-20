@@ -6,7 +6,10 @@
  * An order that should be delivered (live status, a deliverable item, an
  * active client) can still fall through every slip run: its zone has no
  * delivery day, no delivery date can be worked out, or its date is on a
- * weekday its zone does not deliver. Before K26 that was silent — orders
+ * weekday its zone does not deliver. So can an order whose customer has NO
+ * MealsDB client record at all (a new customer who registered at checkout and
+ * was never added — order 31980, Dec 12): every slip loader skips an order
+ * with no client. Before K26 that was silent — orders
  * 31570 and 31369 were simply on no MealsDB slip. This class feeds the two
  * warnings: the "Orders not on any slip" panel on the Packing Slips page and
  * the red notice on the order-edit screen.
@@ -71,18 +74,27 @@ class MealsDB_Unslipped_Orders {
                 }
             }
             $clients = self::active_clients_for_users(array_values($uids));
+            // Users with an INACTIVE record only: not "no record", not listed.
+            $has_record = self::users_with_any_client(array_values(array_diff_key($uids, $clients)));
 
             $excluded        = MealsDB_WC_Order_Query::excluded_order_statuses();
             $non_deliverable = MealsDB_Delivery_Slip_Generator::non_deliverable_product_id_set();
 
             $out = [];
             foreach ($orders as $order) {
-                $client = $clients[(int) ($order['wp_user_id'] ?? 0)] ?? null;
-                if ($client === null) {
-                    continue;
-                }
+                $uid      = (int) ($order['wp_user_id'] ?? 0);
+                $client   = $clients[$uid] ?? null;
                 $override = (string) ($order['delivery_date_override'] ?? '');
-                $reason   = MealsDB_Order_Zone::unslipped_reason($order, $client, $override, $excluded, $non_deliverable);
+                if ($client !== null) {
+                    $reason = MealsDB_Order_Zone::unslipped_reason($order, $client, $override, $excluded, $non_deliverable);
+                } elseif (isset($has_record[$uid])) {
+                    continue;
+                } else {
+                    // No client record: the order's own zone and date are all
+                    // there is, so it is read against an empty profile.
+                    $client = [];
+                    $reason = MealsDB_Order_Zone::no_client_reason($order, $excluded, $non_deliverable);
+                }
                 if ($reason === null) {
                     continue;
                 }
@@ -135,12 +147,26 @@ class MealsDB_Unslipped_Orders {
      * The unslipped reason for ONE order object (order-edit screen), or null
      * when the order is on a slip / is not a delivery order.
      *
+     * With no active client, the order is still flagged when its customer has
+     * no client record at all (one extra query, single order).
+     *
      * @param object                    $wc_order WC_Order.
      * @param array<string, mixed>|null $client   The customer's active client row, or null.
      */
     public static function reason_for_order($wc_order, ?array $client): ?string {
-        if (!is_object($wc_order) || $client === null) {
+        if (!is_object($wc_order)) {
             return null;
+        }
+        if ($client === null) {
+            $uid = method_exists($wc_order, 'get_customer_id') ? (int) $wc_order->get_customer_id() : 0;
+            if ($uid <= 0 || !empty(self::users_with_any_client([$uid]))) {
+                return null;
+            }
+            return MealsDB_Order_Zone::no_client_reason(
+                self::order_row_from_wc_order($wc_order),
+                MealsDB_WC_Order_Query::excluded_order_statuses(),
+                MealsDB_Delivery_Slip_Generator::non_deliverable_product_id_set()
+            );
         }
         return MealsDB_Order_Zone::unslipped_reason(
             self::order_row_from_wc_order($wc_order),
@@ -255,5 +281,40 @@ class MealsDB_Unslipped_Orders {
             $clients[(int) $row['wp_user_id']] = $row;
         }
         return $clients;
+    }
+
+    /**
+     * Which of these WP users have ANY client row, active or not — ONE query.
+     * Used to tell "no record" (listed) from "inactive record" (not listed).
+     *
+     * @param int[] $wp_user_ids
+     * @return array<int, true> keyed by wp_user_id
+     */
+    private static function users_with_any_client(array $wp_user_ids): array {
+        global $wpdb;
+        $wp_user_ids = array_values(array_unique(array_filter(array_map('intval', $wp_user_ids))));
+        if (empty($wp_user_ids) || !isset($wpdb) || !is_object($wpdb)) {
+            return [];
+        }
+
+        $table        = MealsDB_DB::get_table_name(MealsDB_Tables::CLIENTS);
+        $placeholders = implode(',', array_fill(0, count($wp_user_ids), '%d'));
+        $rows = $wpdb->get_results($wpdb->prepare(
+            "SELECT DISTINCT wp_user_id
+             FROM `{$table}`
+             WHERE wp_user_id IN ({$placeholders})",
+            ...$wp_user_ids
+        ), ARRAY_A);
+        if (!is_array($rows)) {
+            // Fail toward NOT listing: a lookup failure must not flood the
+            // panel with every inactive client's orders.
+            return array_fill_keys($wp_user_ids, true);
+        }
+
+        $out = [];
+        foreach ($rows as $row) {
+            $out[(int) $row['wp_user_id']] = true;
+        }
+        return $out;
     }
 }

@@ -396,18 +396,7 @@ class MealsDB_Order_Zone {
         if (array_key_exists('active', $client) && (int) $client['active'] !== 1) {
             return null;
         }
-        if (in_array((string) ($order_row['status'] ?? ''), $excluded_statuses, true)) {
-            return null;
-        }
-        $deliverable = false;
-        foreach ((array) ($order_row['items'] ?? []) as $item) {
-            $pid = (int) (is_array($item) ? ($item['wc_product_id'] ?? 0) : 0);
-            if ($pid > 0 && !isset($non_deliverable[$pid])) {
-                $deliverable = true;
-                break;
-            }
-        }
-        if (!$deliverable) {
+        if (!self::is_delivery_order($order_row, $excluded_statuses, $non_deliverable)) {
             return null;
         }
 
@@ -436,5 +425,52 @@ class MealsDB_Order_Zone {
             );
         }
         return null;
+    }
+
+    /**
+     * Why an order whose customer has NO MealsDB client record lands on no
+     * slip, or null when it is not an order slips would carry.
+     *
+     * Every slip loader keys orders to a client by wp_user_id and skips an
+     * order with no client, so a customer who registered at checkout and was
+     * never added to MealsDB is on no slip at all — order 31980 (Dec 12) was
+     * missed by the Zone 5 run this way. Before this, the warning
+     * skipped such orders too (unslipped_reason() returns null for a null
+     * client), so the miss was silent.
+     *
+     * The caller decides "no record": a customer with an INACTIVE record is
+     * not this case and is still not listed (the record exists; deactivation
+     * is how duplicates and lapsed clients are kept off slips).
+     *
+     * @param array<string, mixed> $order_row         status, items.
+     * @param string[]             $excluded_statuses MealsDB_WC_Order_Query::excluded_order_statuses().
+     * @param array<int, true>     $non_deliverable   MealsDB_Delivery_Slip_Generator::non_deliverable_product_id_set().
+     */
+    public static function no_client_reason(array $order_row, array $excluded_statuses, array $non_deliverable): ?string {
+        if (!self::is_delivery_order($order_row, $excluded_statuses, $non_deliverable)) {
+            return null;
+        }
+        return __('The customer has no Meals DB client record', 'meals-db');
+    }
+
+    /**
+     * Is this an order slips should carry: status not excluded and at least
+     * one deliverable item? The client test is the caller's.
+     *
+     * @param array<string, mixed> $order_row
+     * @param string[]             $excluded_statuses
+     * @param array<int, true>     $non_deliverable
+     */
+    private static function is_delivery_order(array $order_row, array $excluded_statuses, array $non_deliverable): bool {
+        if (in_array((string) ($order_row['status'] ?? ''), $excluded_statuses, true)) {
+            return false;
+        }
+        foreach ((array) ($order_row['items'] ?? []) as $item) {
+            $pid = (int) (is_array($item) ? ($item['wc_product_id'] ?? 0) : 0);
+            if ($pid > 0 && !isset($non_deliverable[$pid])) {
+                return true;
+            }
+        }
+        return false;
     }
 }
